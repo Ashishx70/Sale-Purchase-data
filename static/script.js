@@ -535,6 +535,8 @@ const state = {
 
     files: { sale_details:null, sale_summary:null, purchase_details:null, purchase_summary:null },
 
+    masterFile: null,
+
     saleData: [], purchaseData: [],
 
     currentTab: 'sale',
@@ -681,9 +683,69 @@ fileKeys.forEach(key => {
 
 function checkAllFilesReady() {
 
-    processBtn.disabled = !fileKeys.every(k => state.files[k] !== null);
+    const hasMaster = state.masterFile !== null;
+    const hasFourFiles = fileKeys.every(k => state.files[k] !== null);
+    processBtn.disabled = !(hasMaster || hasFourFiles);
+    const labelEl = processBtn.querySelector('span');
+    if (labelEl) {
+        labelEl.textContent = hasMaster ? 'Load Master Data' : 'Process & Merge';
+    }
 
 }
+
+(function initMasterUploadCard() {
+    const card = document.getElementById('card-master-json');
+    const input = document.getElementById('file-master-json');
+    const nameEl = document.getElementById('name-master-json');
+    const clearBtn = document.getElementById('clear-master-btn');
+    if (!card || !input || !nameEl) return;
+
+    function setMasterFile(file) {
+        if (!file) return;
+        const lower = file.name.toLowerCase();
+        if (!lower.endsWith('.json') && !lower.endsWith('.gz')) {
+            showToast('Error', 'Please select a .json or .json.gz file');
+            return;
+        }
+        state.masterFile = file;
+        nameEl.textContent = file.name;
+        card.classList.add('file-added');
+        if (clearBtn) clearBtn.classList.remove('hidden');
+        checkAllFilesReady();
+    }
+
+    card.addEventListener('click', (e) => {
+        if (e.target.tagName !== 'INPUT' && e.target.tagName !== 'LABEL' && !e.target.closest('button')) {
+            input.click();
+        }
+    });
+
+    input.addEventListener('change', (e) => {
+        const file = e.target.files[0];
+        if (file) setMasterFile(file);
+    });
+
+    card.addEventListener('dragover', (e) => { e.preventDefault(); card.style.borderColor = '#6366f1'; });
+    card.addEventListener('dragleave', () => { card.style.borderColor = ''; });
+    card.addEventListener('drop', (e) => {
+        e.preventDefault();
+        card.style.borderColor = '';
+        const file = e.dataTransfer.files[0];
+        if (file) setMasterFile(file);
+    });
+
+    if (clearBtn) {
+        clearBtn.addEventListener('click', (e) => {
+            e.stopPropagation();
+            state.masterFile = null;
+            input.value = '';
+            nameEl.textContent = 'No file';
+            card.classList.remove('file-added');
+            clearBtn.classList.add('hidden');
+            checkAllFilesReady();
+        });
+    }
+})();
 
 
 
@@ -731,6 +793,171 @@ async function reloadLocalData() {
 
 // ─── Process Files ──────────────────────────────────────────────────────
 
+const MASTER_SALE_COLS = [
+    'no', 'invoice_no', 'type', 'invoice_date', 'warehouse_name',
+    'warehouse_code', 'gst_no', 'order_id', 'item_asin', 'item_sku',
+    'item_name', 'hsn_number', 'quantity', 'item_cost', 'gross',
+    'igst', 'cgst', 'sgst', 'igst_amt', 'cgst_amt', 'sgst_amt',
+    'invoice', 'reason', 'zoho_status', 'invoice_id', 'state_code',
+    'sale_unique_id', 'calc_qty', 'calc_cost', 'calc_gross',
+    'calc_igst', 'calc_cgst', 'calc_sgst', 'calc_igst_amt',
+    'calc_cgst_amt', 'calc_sgst_amt', 'calc_invoice', 'state_code_short', 'sheet_name'
+];
+
+const MASTER_PURCHASE_COLS = [
+    'no', 'invoice_no', 'warehouse_name', 'warehouse_code', 'gst_no',
+    'order_id', 'item_asin', 'item_sku', 'item_name', 'hsn_number',
+    'quantity', 'item_cost', 'gross', 'igst', 'cgst', 'sgst',
+    'igst_amt', 'cgst_amt', 'sgst_amt', 'invoice',
+    'purchase_unique_id', 'calc_qty', 'calc_cost', 'calc_gross',
+    'calc_igst', 'calc_cgst', 'calc_sgst', 'calc_igst_amt',
+    'calc_cgst_amt', 'calc_sgst_amt', 'calc_total_amt', 'sheet_name'
+];
+
+function normalizeMasterRows(rawRows, cols, defaultCols, fy) {
+    if (!Array.isArray(rawRows) || rawRows.length === 0) return [];
+    const headerCols = Array.isArray(cols) && cols.length > 0 ? cols : defaultCols;
+    const out = new Array(rawRows.length);
+    for (let idx = 0; idx < rawRows.length; idx++) {
+        const r = rawRows[idx];
+        if (Array.isArray(r)) {
+            const obj = {};
+            for (let c = 0; c < headerCols.length; c++) {
+                obj[headerCols[c]] = r[c] !== undefined ? r[c] : '';
+            }
+            if (!obj.sheet_name) obj.sheet_name = fy;
+            out[idx] = obj;
+        } else if (r && typeof r === 'object') {
+            if (!r.sheet_name) r.sheet_name = fy;
+            out[idx] = r;
+        } else {
+            out[idx] = {};
+        }
+    }
+    return out;
+}
+
+async function readMasterJsonFile(file) {
+    const headerBytes = new Uint8Array(await file.slice(0, 2).arrayBuffer());
+    const isGzip = (headerBytes.length >= 2 && headerBytes[0] === 0x1f && headerBytes[1] === 0x8b);
+    let jsonText = '';
+    if (isGzip) {
+        if (typeof DecompressionStream === 'undefined') {
+            throw new Error('Browser does not support Gzip decompression. Please upload uncompressed .json.');
+        }
+        const decompressedStream = file.stream().pipeThrough(new DecompressionStream('gzip'));
+        jsonText = await new Response(decompressedStream).text();
+    } else {
+        jsonText = await file.text();
+    }
+    const parsed = JSON.parse(jsonText);
+    if (!parsed || typeof parsed !== 'object') {
+        throw new Error('Invalid Master JSON format');
+    }
+    const fy = parsed.financial_year || state.currentFY || '';
+    const saleRows = normalizeMasterRows(parsed.sale, parsed.sale_columns, MASTER_SALE_COLS, fy);
+    const purchaseRows = normalizeMasterRows(parsed.purchase, parsed.purchase_columns, MASTER_PURCHASE_COLS, fy);
+    if (saleRows.length === 0 && purchaseRows.length === 0) {
+        throw new Error('Master JSON file contains 0 Sale and 0 Purchase rows');
+    }
+    return { fy, saleRows, purchaseRows };
+}
+
+function applyProcessedPreviewResult(data) {
+    progressFill.style.width = '100%';
+    loaderText.textContent = 'Done!';
+
+    state.saleData = data.sale_preview || [];
+    state.purchaseData = data.purchase_preview || [];
+    state.saleOffset = state.saleData.length;
+    state.purchaseOffset = state.purchaseData.length;
+    state.saleTotal = data.sale_count || 0;
+    state.purchaseTotal = data.purchase_count || 0;
+
+    document.getElementById('sale-count').textContent = formatNumber(state.saleTotal);
+    document.getElementById('purchase-count').textContent = formatNumber(state.purchaseTotal);
+    document.getElementById('total-count').textContent = formatNumber(state.saleTotal + state.purchaseTotal);
+    if (data.financial_year) {
+        state.currentFY = data.financial_year;
+        document.getElementById('fy-badge').textContent = `FY ${data.financial_year}`;
+    }
+
+    if ((data.sale_duplicates || 0) > 0 || (data.purchase_duplicates || 0) > 0) {
+        showToast('Success', `Duplicates skipped: Sale=${data.sale_duplicates || 0}, Purchase=${data.purchase_duplicates || 0}`);
+    }
+
+    setTimeout(() => {
+        loaderSection.classList.add('hidden');
+        resultSection.classList.remove('hidden');
+        renderTable(state.currentTab || 'sale');
+        updateHeaderStatus(state.saleTotal, state.purchaseTotal);
+        checkAllFilesReady();
+        showToast('Success', `Loaded! Sale: ${formatNumber(state.saleTotal)}, Purchase: ${formatNumber(state.purchaseTotal)}`);
+    }, 300);
+}
+
+async function processMasterJsonFile(file) {
+    loaderText.textContent = `Reading & decompressing ${file.name}...`;
+    progressFill.style.width = '10%';
+
+    const { fy, saleRows, purchaseRows } = await readMasterJsonFile(file);
+    const totalMax = Math.max(saleRows.length, purchaseRows.length);
+    const CHUNK_SIZE = 2500;
+    const totalChunks = Math.max(1, Math.ceil(totalMax / CHUNK_SIZE));
+
+    let totalSaleDups = 0;
+    let totalPurchDups = 0;
+    let finalSaleCount = 0;
+    let finalPurchCount = 0;
+
+    for (let c = 0; c < totalChunks; c++) {
+        const start = c * CHUNK_SIZE;
+        const end = start + CHUNK_SIZE;
+        const saleChunk = saleRows.slice(start, end);
+        const purchaseChunk = purchaseRows.slice(start, end);
+        const pct = Math.min(95, 15 + Math.round(((c + 1) / totalChunks) * 80));
+
+        loaderText.textContent = `Loading Master Data chunk ${c + 1}/${totalChunks} (${formatNumber(Math.min(end, totalMax))} / ${formatNumber(totalMax)} rows)...`;
+        progressFill.style.width = pct + '%';
+
+        const { ok, data } = await safeFetchJson('/api/master-upload-chunk', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+                financial_year: fy,
+                sale_rows: saleChunk,
+                purchase_rows: purchaseChunk
+            })
+        });
+        if (!ok || data.error) {
+            throw new Error(data.error || `Failed saving chunk ${c + 1}`);
+        }
+        totalSaleDups += (data.sale_duplicates || 0);
+        totalPurchDups += (data.purchase_duplicates || 0);
+        finalSaleCount = data.sale_count ?? finalSaleCount;
+        finalPurchCount = data.purchase_count ?? finalPurchCount;
+    }
+
+    loaderText.textContent = 'Preparing preview table...';
+    progressFill.style.width = '98%';
+
+    const previewLimit = Math.max(100, state.pageSize || 25);
+    const { ok: okPrev, data: prevData } = await safeFetchJson(`/preview-more?offset=0&limit=${previewLimit}`);
+    if (!okPrev || prevData.error) {
+        throw new Error(prevData.error || 'Failed to load preview rows');
+    }
+
+    applyProcessedPreviewResult({
+        sale_preview: prevData.sale_data || [],
+        purchase_preview: prevData.purchase_data || [],
+        sale_count: prevData.sale_total ?? finalSaleCount,
+        purchase_count: prevData.purchase_total ?? finalPurchCount,
+        sale_duplicates: totalSaleDups,
+        purchase_duplicates: totalPurchDups,
+        financial_year: fy
+    });
+}
+
 processBtn.addEventListener('click', async () => {
 
     if (processBtn.disabled) return;
@@ -741,7 +968,16 @@ processBtn.addEventListener('click', async () => {
 
     processBtn.disabled = true;
 
-
+    if (state.masterFile) {
+        try {
+            await processMasterJsonFile(state.masterFile);
+        } catch (err) {
+            loaderSection.classList.add('hidden');
+            checkAllFilesReady();
+            showToast('Error', err.message || 'Master file upload failed');
+        }
+        return;
+    }
 
     const steps = [
 
@@ -793,63 +1029,7 @@ processBtn.addEventListener('click', async () => {
 
         if (!res.ok || data.error) throw new Error(data.error || 'Upload failed');
 
-
-
-        progressFill.style.width = '100%';
-
-        loaderText.textContent = 'Done!';
-
-
-
-        state.saleData = data.sale_preview || [];
-
-        state.purchaseData = data.purchase_preview || [];
-
-        state.saleOffset = state.saleData.length;
-
-        state.purchaseOffset = state.purchaseData.length;
-
-        state.saleTotal = data.sale_count;
-
-        state.purchaseTotal = data.purchase_count;
-
-
-
-        document.getElementById('sale-count').textContent = formatNumber(data.sale_count);
-
-        document.getElementById('purchase-count').textContent = formatNumber(data.purchase_count);
-
-        document.getElementById('total-count').textContent = formatNumber(data.sale_count + data.purchase_count);
-
-        if (data.financial_year) {
-
-            state.currentFY = data.financial_year;
-
-            document.getElementById('fy-badge').textContent = `FY ${data.financial_year}`;
-
-        }
-
-
-
-        if (data.sale_duplicates > 0 || data.purchase_duplicates > 0)
-
-            showToast('🔍', `Duplicates skipped: Sale=${data.sale_duplicates}, Purchase=${data.purchase_duplicates}`);
-
-
-
-        setTimeout(() => {
-
-            loaderSection.classList.add('hidden');
-
-            resultSection.classList.remove('hidden');
-
-            renderTable('sale');
-
-            updateHeaderStatus(data.sale_count, data.purchase_count);
-
-            showToast('✅', `Processed! Sale: ${data.sale_count}, Purchase: ${data.purchase_count}`);
-
-        }, 400);
+        applyProcessedPreviewResult(data);
 
     } catch(err) {
 
@@ -857,9 +1037,9 @@ processBtn.addEventListener('click', async () => {
 
         loaderSection.classList.add('hidden');
 
-        processBtn.disabled = false;
+        checkAllFilesReady();
 
-        showToast('❌', err.message);
+        showToast('Error', err.message);
 
     }
 

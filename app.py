@@ -5265,6 +5265,107 @@ def upload_files():
         return jsonify({'error': str(e)}), 500
 
 
+SALE_TABLE_KEYS = [
+    'no', 'invoice_no', 'type', 'invoice_date', 'warehouse_name',
+    'warehouse_code', 'gst_no', 'order_id', 'item_asin', 'item_sku',
+    'item_name', 'hsn_number', 'quantity', 'item_cost', 'gross',
+    'igst', 'cgst', 'sgst', 'igst_amt', 'cgst_amt', 'sgst_amt',
+    'invoice', 'reason', 'zoho_status', 'invoice_id', 'state_code',
+    'sale_unique_id', 'calc_qty', 'calc_cost', 'calc_gross',
+    'calc_igst', 'calc_cgst', 'calc_sgst', 'calc_igst_amt',
+    'calc_cgst_amt', 'calc_sgst_amt', 'calc_invoice', 'state_code_short', 'sheet_name'
+]
+
+PURCHASE_TABLE_KEYS = [
+    'no', 'invoice_no', 'warehouse_name', 'warehouse_code', 'gst_no',
+    'order_id', 'item_asin', 'item_sku', 'item_name', 'hsn_number',
+    'quantity', 'item_cost', 'gross', 'igst', 'cgst', 'sgst',
+    'igst_amt', 'cgst_amt', 'sgst_amt', 'invoice',
+    'purchase_unique_id', 'calc_qty', 'calc_cost', 'calc_gross',
+    'calc_igst', 'calc_cgst', 'calc_sgst', 'calc_igst_amt',
+    'calc_cgst_amt', 'calc_sgst_amt', 'calc_total_amt', 'sheet_name'
+]
+
+
+def _insert_master_rows_chunk(conn, table_name, keys, rows, fy_str):
+    """Insert a chunk of pre-processed rows into SQLite using INSERT OR IGNORE."""
+    if not rows:
+        cnt = conn.execute(f"SELECT COUNT(*) FROM {table_name}").fetchone()[0]
+        return 0, 0, cnt
+
+    init_count = conn.execute(f"SELECT COUNT(*) FROM {table_name}").fetchone()[0]
+    start_no = conn.execute(f"SELECT COALESCE(MAX(no), 0) FROM {table_name}").fetchone()[0]
+
+    batch = []
+    for idx, row in enumerate(rows):
+        if not isinstance(row, dict):
+            continue
+        vals = []
+        for k in keys:
+            if k == 'no':
+                vals.append(start_no + idx + 1)
+            elif k == 'sheet_name':
+                vals.append(row.get('sheet_name') or fy_str)
+            else:
+                v = row.get(k, '')
+                vals.append('' if v is None else v)
+        batch.append(tuple(vals))
+
+    if batch:
+        placeholders = ','.join(['?' for _ in keys])
+        conn.execute("BEGIN TRANSACTION")
+        conn.executemany(
+            f"INSERT OR IGNORE INTO {table_name} ({','.join(keys)}) VALUES ({placeholders})",
+            batch
+        )
+        conn.commit()
+
+    final_count = conn.execute(f"SELECT COUNT(*) FROM {table_name}").fetchone()[0]
+    inserted = final_count - init_count
+    dups = len(batch) - inserted
+    return inserted, dups, final_count
+
+
+@app.route('/api/master-upload-chunk', methods=['POST'])
+def master_upload_chunk():
+    """Save a chunk of pre-processed Master JSON rows directly into local SQLite."""
+    conn = None
+    try:
+        payload = request.get_json(force=True, silent=True) or {}
+        fy_str = str(payload.get('financial_year') or get_financial_year()).strip()
+        sale_rows = payload.get('sale_rows') or []
+        purchase_rows = payload.get('purchase_rows') or []
+
+        conn = get_db_connection()
+        s_ins, s_dups, s_total = _insert_master_rows_chunk(conn, 'sale', SALE_TABLE_KEYS, sale_rows, fy_str)
+        p_ins, p_dups, p_total = _insert_master_rows_chunk(conn, 'purchase', PURCHASE_TABLE_KEYS, purchase_rows, fy_str)
+        conn.close()
+        conn = None
+
+        del sale_rows, purchase_rows, payload
+        gc.collect()
+
+        return jsonify({
+            'success': True,
+            'sale_inserted': s_ins,
+            'sale_duplicates': s_dups,
+            'sale_count': s_total,
+            'purchase_inserted': p_ins,
+            'purchase_duplicates': p_dups,
+            'purchase_count': p_total,
+            'financial_year': fy_str
+        })
+    except Exception as e:
+        if conn:
+            try:
+                conn.close()
+            except Exception:
+                pass
+        gc.collect()
+        traceback.print_exc()
+        return jsonify({'error': str(e)}), 500
+
+
 @app.route('/export', methods=['GET'])
 def export_file():
     """Export processed data as Excel."""
@@ -5465,107 +5566,72 @@ def prepare_sync():
                         print(f"Fallback cache query failed: {str(cache_err)}", flush=True)
                     
         conn = get_db_connection()
-        conn.row_factory = sqlite3.Row
         cursor = conn.cursor()
-        
+
         # Get count of original records
         cursor.execute("SELECT COUNT(*) FROM sale")
         original_sale_count = cursor.fetchone()[0]
         cursor.execute("SELECT COUNT(*) FROM purchase")
         original_purchase_count = cursor.fetchone()[0]
-        
-        # Write to temporary tables in local_store.db
-        conn.execute("DROP TABLE IF EXISTS sync_sale_temp")
-        conn.execute("DROP TABLE IF EXISTS sync_purchase_temp")
-        conn.execute("CREATE TABLE sync_sale_temp AS SELECT * FROM sale WHERE 1=0")
-        conn.execute("CREATE TABLE sync_purchase_temp AS SELECT * FROM purchase WHERE 1=0")
-        
-        sale_keys = [
-            'no', 'invoice_no', 'type', 'invoice_date', 'warehouse_name',
-            'warehouse_code', 'gst_no', 'order_id', 'item_asin', 'item_sku',
-            'item_name', 'hsn_number', 'quantity', 'item_cost', 'gross',
-            'igst', 'cgst', 'sgst', 'igst_amt', 'cgst_amt', 'sgst_amt',
-            'invoice', 'reason', 'zoho_status', 'invoice_id', 'state_code',
-            'sale_unique_id', 'calc_qty', 'calc_cost', 'calc_gross',
-            'calc_igst', 'calc_cgst', 'calc_sgst', 'calc_igst_amt',
-            'calc_cgst_amt', 'calc_sgst_amt', 'calc_invoice', 'state_code_short', 'sheet_name'
-        ]
-        
-        purchase_keys = [
-            'no', 'invoice_no', 'warehouse_name', 'warehouse_code', 'gst_no',
-            'order_id', 'item_asin', 'item_sku', 'item_name', 'hsn_number',
-            'quantity', 'item_cost', 'gross', 'igst', 'cgst', 'sgst',
-            'igst_amt', 'cgst_amt', 'sgst_amt', 'invoice',
-            'purchase_unique_id', 'calc_qty', 'calc_cost', 'calc_gross',
-            'calc_igst', 'calc_cgst', 'calc_sgst', 'calc_igst_amt',
-            'calc_cgst_amt', 'calc_sgst_amt', 'calc_total_amt', 'sheet_name'
-        ]
-        
-        # Filter and insert sales row by row using a cursor to keep memory flat
-        cursor.execute("SELECT * FROM sale ORDER BY no ASC")
-        skipped_sale = 0
-        inserted_sale = 0
+
+        def _populate_sync_temp_sql(src_table, temp_table, keys, uid_col, existing_ids, existing_count):
+            conn.execute(f"DROP TABLE IF EXISTS {temp_table}")
+            conn.execute(f"CREATE TABLE {temp_table} AS SELECT * FROM {src_table} WHERE 1=0")
+            all_cols = ','.join(keys)
+            non_no_keys = [k for k in keys if k != 'no']
+
+            if mode == 'append' and existing_ids:
+                conn.execute("DROP TABLE IF EXISTS _tmp_existing_uids")
+                conn.execute("CREATE TEMP TABLE _tmp_existing_uids (uid TEXT PRIMARY KEY)")
+                conn.execute("BEGIN TRANSACTION")
+                conn.executemany(
+                    "INSERT OR IGNORE INTO _tmp_existing_uids (uid) VALUES (?)",
+                    ((u,) for u in existing_ids)
+                )
+                conn.commit()
+                existing_ids.clear()
+                other_s_cols = ','.join(f"s.{k}" for k in non_no_keys)
+                conn.execute(
+                    f"INSERT INTO {temp_table} ({all_cols}) "
+                    f"SELECT (? + ROW_NUMBER() OVER (ORDER BY s.no ASC)), {other_s_cols} "
+                    f"FROM {src_table} s "
+                    f"LEFT JOIN _tmp_existing_uids e ON TRIM(s.{uid_col}) = e.uid "
+                    f"WHERE e.uid IS NULL "
+                    f"ORDER BY s.no ASC",
+                    (existing_count,)
+                )
+                conn.execute("DROP TABLE IF EXISTS _tmp_existing_uids")
+            else:
+                base_no = existing_count if mode == 'append' else 0
+                other_cols = ','.join(non_no_keys)
+                conn.execute(
+                    f"INSERT INTO {temp_table} ({all_cols}) "
+                    f"SELECT (? + ROW_NUMBER() OVER (ORDER BY no ASC)), {other_cols} "
+                    f"FROM {src_table} "
+                    f"ORDER BY no ASC",
+                    (base_no,)
+                )
+            conn.commit()
+            return conn.execute(f"SELECT COUNT(*) FROM {temp_table}").fetchone()[0]
+
         existing_sale_count = max(sheet_sale_count, len(existing_sale_ids)) if mode == 'append' else 0
-        
-        sale_batch = []
-        for r in cursor:
-            row = dict(r)
-            uid = str(row.get('sale_unique_id', ''))
-            if mode == 'append' and uid in existing_sale_ids:
-                skipped_sale += 1
-            else:
-                row['no'] = existing_sale_count + inserted_sale + 1
-                sale_batch.append(tuple(row.get(k, '') for k in sale_keys))
-                inserted_sale += 1
-                
-            if len(sale_batch) >= 1000:
-                placeholders = ','.join(['?' for _ in sale_keys])
-                conn.execute("BEGIN TRANSACTION")
-                conn.executemany(f"INSERT INTO sync_sale_temp ({','.join(sale_keys)}) VALUES ({placeholders})", sale_batch)
-                conn.commit()
-                sale_batch = []
-                
-        if sale_batch:
-            placeholders = ','.join(['?' for _ in sale_keys])
-            conn.execute("BEGIN TRANSACTION")
-            conn.executemany(f"INSERT INTO sync_sale_temp ({','.join(sale_keys)}) VALUES ({placeholders})", sale_batch)
-            conn.commit()
-            
-        # Filter and insert purchases row by row using a cursor to keep memory flat
-        cursor.execute("SELECT * FROM purchase ORDER BY no ASC")
-        skipped_purchase = 0
-        inserted_purchase = 0
+        inserted_sale = _populate_sync_temp_sql(
+            'sale', 'sync_sale_temp', SALE_TABLE_KEYS, 'sale_unique_id',
+            existing_sale_ids, existing_sale_count
+        )
+        skipped_sale = original_sale_count - inserted_sale
+
         existing_purchase_count = max(sheet_purchase_count, len(existing_purchase_ids)) if mode == 'append' else 0
-        
-        purchase_batch = []
-        for r in cursor:
-            row = dict(r)
-            uid = str(row.get('purchase_unique_id', ''))
-            if mode == 'append' and uid in existing_purchase_ids:
-                skipped_purchase += 1
-            else:
-                row['no'] = existing_purchase_count + inserted_purchase + 1
-                purchase_batch.append(tuple(row.get(k, '') for k in purchase_keys))
-                inserted_purchase += 1
-                
-            if len(purchase_batch) >= 1000:
-                placeholders = ','.join(['?' for _ in purchase_keys])
-                conn.execute("BEGIN TRANSACTION")
-                conn.executemany(f"INSERT INTO sync_purchase_temp ({','.join(purchase_keys)}) VALUES ({placeholders})", purchase_batch)
-                conn.commit()
-                purchase_batch = []
-                
-        if purchase_batch:
-            placeholders = ','.join(['?' for _ in purchase_keys])
-            conn.execute("BEGIN TRANSACTION")
-            conn.executemany(f"INSERT INTO sync_purchase_temp ({','.join(purchase_keys)}) VALUES ({placeholders})", purchase_batch)
-            conn.commit()
-            
+        inserted_purchase = _populate_sync_temp_sql(
+            'purchase', 'sync_purchase_temp', PURCHASE_TABLE_KEYS, 'purchase_unique_id',
+            existing_purchase_ids, existing_purchase_count
+        )
+        skipped_purchase = original_purchase_count - inserted_purchase
+
         conn.close()
-        
+
         # Free memory
         del existing_sale_ids, existing_purchase_ids
-        import gc
         gc.collect()
         
         print(f"[SYNC PREPARE SUCCESS] [OK] Ready to sync: {inserted_sale} sales, {inserted_purchase} purchases. (Skipped: {skipped_sale} sales, {skipped_purchase} purchases)", flush=True)

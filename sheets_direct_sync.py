@@ -233,7 +233,7 @@ def get_existing_unique_ids_fast(spreadsheet_id, tab_name):
         spreadsheetId=spreadsheet_id,
         ranges=[
             f"'{tab_name}'!AA:AA",
-            f"'{tab_name}'!AU:AU",
+            f"'{tab_name}'!BH:BH",
             f"'{tab_name}'!A:A",
             f"'{tab_name}'!AN:AN"
         ]
@@ -268,6 +268,8 @@ def get_existing_unique_ids_fast(spreadsheet_id, tab_name):
         for r in vals[2:]:
             if r and str(r[0]).strip():
                 purchase_count += 1
+
+    del res, val_ranges
                 
     return {
         'sale_ids': sale_ids,
