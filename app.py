@@ -3228,179 +3228,169 @@ def sync_selected_sheets_worker(selected_sheets, clear_first=False):
     for s_idx, target in enumerate(selected_sheets):
         sheet_base_pct = int((s_idx / num_sheets) * 90)
         sheet_span = int(90 / num_sheets)
-        
+
         _supabase_sync_status["message"] = f"Reading '{target}' from Google Sheets..."
         _supabase_sync_status["percent"] = max(10, sheet_base_pct + 5)
-        print(f"[TURSO SYNC] [{target}] Reading data for Turso sync...", flush=True)
+        print(f"[TURSO SYNC] [{target}] Streaming data to Turso (5,000 rows/pipeline)...", flush=True)
 
-        sale_rows = []
-        purch_rows = []
+        target_s_synced = 0
+        target_p_synced = 0
+        sync_lock = threading.Lock()
+        cleared_target = False
 
-        # 1. Try Direct Google Sheets API via Service Account (if available)
+        def _ensure_target_cleared():
+            nonlocal cleared_target
+            if cleared_target:
+                return
+            cleared_target = True
+            try:
+                t_s, t_p = turso_client.get_turso_sheet_counts(target)
+                if t_s > 0 or t_p > 0:
+                    turso_client.execute_pipeline([
+                        {"sql": "DELETE FROM sale_cache WHERE sheet_name = ?", "args": [turso_client.to_turso_val(target)]},
+                        {"sql": "DELETE FROM purchase_cache WHERE sheet_name = ?", "args": [turso_client.to_turso_val(target)]}
+                    ])
+                    print(f"[TURSO REWRITE] Cleared existing records for '{target}'.", flush=True)
+            except Exception as del_err:
+                print(f"[TURSO REWRITE WARN] Error clearing '{target}': {del_err}", flush=True)
+
+        def _upload_slice_to_turso(sale_slice, purch_slice, pct_now):
+            nonlocal target_s_synced, target_p_synced, total_sale_all, total_purchase_all
+            PIPELINE_CHUNK = 5000
+            s_chunks = [sale_slice[i:i + PIPELINE_CHUNK] for i in range(0, len(sale_slice), PIPELINE_CHUNK)]
+            p_chunks = [purch_slice[i:i + PIPELINE_CHUNK] for i in range(0, len(purch_slice), PIPELINE_CHUNK)]
+
+            tasks = []
+            max_chunks = max(len(s_chunks), len(p_chunks))
+            for idx in range(max_chunks):
+                if idx < len(s_chunks):
+                    tasks.append(("sale_cache", s_chunks[idx], True))
+                if idx < len(p_chunks):
+                    tasks.append(("purchase_cache", p_chunks[idx], False))
+
+            def _worker(table_name, chunk_data, is_sale):
+                nonlocal target_s_synced, target_p_synced, total_sale_all, total_purchase_all
+                turso_client.batch_insert_turso(table_name, chunk_data, chunk_size=2500, pipeline_batch=5000)
+                chunk_len = len(chunk_data)
+                with sync_lock:
+                    if is_sale:
+                        total_sale_all += chunk_len
+                        target_s_synced += chunk_len
+                    else:
+                        total_purchase_all += chunk_len
+                        target_p_synced += chunk_len
+                    _supabase_sync_status["percent"] = pct_now
+                    _supabase_sync_status["sale_synced"] = total_sale_all
+                    _supabase_sync_status["purchase_synced"] = total_purchase_all
+                    _supabase_sync_status["message"] = f"Saving '{target}' | Sales: {target_s_synced:,} | Purchases: {target_p_synced:,} ({pct_now}%)"
+
+            with ThreadPoolExecutor(max_workers=4) as executor:
+                futures = [executor.submit(_worker, tbl, chk, is_s) for tbl, chk, is_s in tasks]
+                for fut in as_completed(futures):
+                    try:
+                        fut.result()
+                    except Exception as ex:
+                        print(f"[TURSO CHUNK ERROR] {target}: {ex}", flush=True)
+
+        direct_streamed = False
+        # 1. Direct Google Sheets API v4 (9-column 15,000-row streaming slices, ~5MB RAM!)
         try:
-            from sheets_direct_sync import is_direct_sync_available, get_spreadsheet_id_for_target, read_sheet_sales_and_purchases_direct
+            from sheets_direct_sync import (
+                is_direct_sync_available,
+                get_spreadsheet_id_for_target,
+                iter_sheet_sales_and_purchases_direct_chunked
+            )
             if is_direct_sync_available():
                 direct_sid = get_spreadsheet_id_for_target(target)
                 if direct_sid:
-                    print(f"[TURSO SYNC] [{target}] Using authenticated Google Sheets API v4 (SSID: {direct_sid})...", flush=True)
-                    sale_rows, purch_rows = read_sheet_sales_and_purchases_direct(direct_sid, target)
-                    print(f"[TURSO SYNC] [{target}] Direct API fetched {len(sale_rows):,} sales & {len(purch_rows):,} purchases!", flush=True)
+                    print(f"[TURSO SYNC] [{target}] Streaming 9 cols via Direct API v4 (SSID: {direct_sid})...", flush=True)
+                    for sale_slice, purch_slice, cur_end, total_grid in iter_sheet_sales_and_purchases_direct_chunked(
+                        direct_sid, target, row_batch_size=15000
+                    ):
+                        direct_streamed = True
+                        _ensure_target_cleared()
+                        pct_now = min(98, max(12, sheet_base_pct + int((cur_end / max(1, total_grid)) * sheet_span)))
+                        _upload_slice_to_turso(sale_slice, purch_slice, pct_now)
+                        del sale_slice, purch_slice
+                        gc.collect()
         except Exception as direct_err:
-            print(f"[TURSO SYNC] [{target}] Direct API error: {direct_err}. Trying GViz fallback...", flush=True)
+            print(f"[TURSO SYNC] [{target}] Direct streaming error: {direct_err}. Trying GViz fallback...", flush=True)
 
-        # 2. Fast Parallel GViz download for Sales and Purchases
-        if not sale_rows and not purch_rows:
+        # 2. GViz Streaming Fallback (line-by-line stream, flushes every 10,000 rows)
+        if not direct_streamed:
             meta = get_gviz_metadata(target)
             if meta:
                 ss_id = meta.get("spreadsheet_id")
                 gid = meta.get("gid", "0")
 
-                def fetch_sales_gviz():
-                    try:
-                        q_sale = urllib.parse.quote("SELECT E, AA, AB, AC, AL")
-                        gviz_url_sale = f"https://docs.google.com/spreadsheets/d/{ss_id}/gviz/tq?tqx=out:csv&gid={gid}&tq={q_sale}"
-                        r_sale = requests.get(gviz_url_sale, timeout=60)
-                        if r_sale.status_code == 200:
-                            reader = csv.reader(io.StringIO(r_sale.text))
-                            rows = list(reader)
-                            if len(rows) > 1:
-                                seen = set()
-                                s_list = []
-                                for r in rows[1:]:
-                                    if len(r) < 5: continue
-                                    k = str(r[1]).strip().upper()
-                                    if not k or k in seen: continue
-                                    seen.add(k)
-                                    try: qty = float(str(r[2]).replace(',', '').strip()) if r[2] else 0.0
-                                    except ValueError: qty = 0.0
-                                    try: rate = float(str(r[3]).replace(',', '').strip()) if r[3] else 0.0
-                                    except ValueError: rate = 0.0
-                                    s_list.append({
-                                        "key": k,
-                                        "seller_name": str(r[0]).strip()[:150],
-                                        "qty": qty,
-                                        "rate": rate,
-                                        "state": str(r[4]).strip()[:50],
-                                        "sheet_name": target
-                                    })
-                                return s_list
-                    except Exception as err:
-                        print(f"[SYNC SALE ERROR] {target}: {err}", flush=True)
-                    return []
+                def _stream_gviz_to_turso(q_str, is_sale):
+                    gviz_url = f"https://docs.google.com/spreadsheets/d/{ss_id}/gviz/tq?tqx=out:csv&gid={gid}&tq={urllib.parse.quote(q_str)}"
+                    buf = []
+                    header_seen = False
+                    with requests.get(gviz_url, timeout=60, stream=True) as resp:
+                        if resp.status_code != 200:
+                            return
+                        line_iter = (ln for ln in resp.iter_lines(decode_unicode=True) if ln is not None)
+                        for r in csv.reader(line_iter):
+                            if not header_seen:
+                                header_seen = True
+                                continue
+                            if is_sale:
+                                if len(r) < 5: continue
+                                k = str(r[1]).strip().upper()
+                                if not k: continue
+                                try: qty = float(str(r[2]).replace(',', '').strip()) if r[2] else 0.0
+                                except ValueError: qty = 0.0
+                                try: rate = float(str(r[3]).replace(',', '').strip()) if r[3] else 0.0
+                                except ValueError: rate = 0.0
+                                buf.append({
+                                    "key": k,
+                                    "seller_name": str(r[0]).strip()[:150],
+                                    "qty": qty,
+                                    "rate": rate,
+                                    "state": str(r[4]).strip()[:50],
+                                    "sheet_name": target
+                                })
+                            else:
+                                if len(r) < 4: continue
+                                pk = str(r[1]).strip().upper()
+                                if not pk: continue
+                                try: pqty = float(str(r[2]).replace(',', '').strip()) if r[2] else 0.0
+                                except ValueError: pqty = 0.0
+                                try: prate = float(str(r[3]).replace(',', '').strip()) if r[3] else 0.0
+                                except ValueError: prate = 0.0
+                                buf.append({
+                                    "key": pk,
+                                    "seller_name": str(r[0]).strip()[:150],
+                                    "qty": pqty,
+                                    "rate": prate,
+                                    "sheet_name": target
+                                })
+                            if len(buf) >= 10000:
+                                _ensure_target_cleared()
+                                pct_now = min(98, max(15, sheet_base_pct + int(sheet_span * 0.5)))
+                                _upload_slice_to_turso(buf if is_sale else [], [] if is_sale else buf, pct_now)
+                                buf.clear()
+                                gc.collect()
+                    if buf:
+                        _ensure_target_cleared()
+                        pct_now = min(98, max(20, sheet_base_pct + int(sheet_span * 0.9)))
+                        _upload_slice_to_turso(buf if is_sale else [], [] if is_sale else buf, pct_now)
+                        buf.clear()
+                        gc.collect()
 
-                def fetch_purch_gviz():
-                    try:
-                        q_purch = urllib.parse.quote("SELECT AP, BH, BI, BJ WHERE BH IS NOT NULL")
-                        gviz_url_purch = f"https://docs.google.com/spreadsheets/d/{ss_id}/gviz/tq?tqx=out:csv&gid={gid}&tq={q_purch}"
-                        r_purch = requests.get(gviz_url_purch, timeout=60)
-                        if r_purch.status_code == 200:
-                            reader = csv.reader(io.StringIO(r_purch.text))
-                            p_rows = list(reader)
-                            if len(p_rows) > 1:
-                                p_seen = set()
-                                p_list = []
-                                for pr in p_rows[1:]:
-                                    if len(pr) < 4: continue
-                                    pk = str(pr[1]).strip().upper()
-                                    if not pk or pk in p_seen: continue
-                                    p_seen.add(pk)
-                                    try: pqty = float(str(pr[2]).replace(',', '').strip()) if pr[2] else 0.0
-                                    except ValueError: pqty = 0.0
-                                    try: prate = float(str(pr[3]).replace(',', '').strip()) if pr[3] else 0.0
-                                    except ValueError: prate = 0.0
-                                    p_list.append({
-                                        "key": pk,
-                                        "seller_name": str(pr[0]).strip()[:150],
-                                        "qty": pqty,
-                                        "rate": prate,
-                                        "sheet_name": target
-                                    })
-                                return p_list
-                    except Exception as p_err:
-                        print(f"[SYNC PURCH ERROR] {target}: {p_err}", flush=True)
-                    return []
-
-                # Download Sales & Purchases simultaneously in parallel threads
-                with ThreadPoolExecutor(max_workers=2) as dl_pool:
-                    fut_s = dl_pool.submit(fetch_sales_gviz)
-                    fut_p = dl_pool.submit(fetch_purch_gviz)
-                    sale_rows = fut_s.result()
-                    purch_rows = fut_p.result()
-
-        if not sale_rows and not purch_rows:
-            print(f"[TURSO SYNC] [{target}] [WARN] No data rows could be retrieved from sheet! Check permissions.", flush=True)
-            continue
-
-        # Targeted Sheet Refresh: Wipe ONLY this target sheet's previous records before writing fresh ones (~50ms)
-        try:
-            turso_client.execute_pipeline([
-                {"sql": "DELETE FROM sale_cache WHERE sheet_name = ?", "args": [turso_client.to_turso_val(target)]},
-                {"sql": "DELETE FROM purchase_cache WHERE sheet_name = ?", "args": [turso_client.to_turso_val(target)]}
-            ])
-            print(f"[TURSO REWRITE] Cleared existing records for sheet '{target}'. Other sheets remain untouched.", flush=True)
-        except Exception as del_err:
-            print(f"[TURSO REWRITE WARN] Error clearing old records for '{target}': {del_err}", flush=True)
-
-        _supabase_sync_status["message"] = f"Downloaded '{target}' ({len(sale_rows):,} sales, {len(purch_rows):,} purchases). Rewriting into Turso..."
-        _supabase_sync_status["percent"] = min(95, sheet_base_pct + int(sheet_span * 0.35))
-
-        # High-Speed Parallel Upload to Turso (500 rows/batch, max_workers=4, Sales + Purchases simultaneous)
-        CHUNK_SIZE = 500
-        total_s_count = len(sale_rows)
-        total_p_count = len(purch_rows)
-        target_s_synced = 0
-        target_p_synced = 0
-        sync_lock = threading.Lock()
-
-        # Slice into chunks of 500
-        s_chunks = [sale_rows[i:i + CHUNK_SIZE] for i in range(0, total_s_count, CHUNK_SIZE)]
-        p_chunks = [purch_rows[i:i + CHUNK_SIZE] for i in range(0, total_p_count, CHUNK_SIZE)]
-
-        # Interleave tasks: alternating (table, chunk, is_sale) so workers pick both tables simultaneously
-        tasks = []
-        max_chunks = max(len(s_chunks), len(p_chunks))
-        for idx in range(max_chunks):
-            if idx < len(s_chunks):
-                tasks.append(("sale_cache", s_chunks[idx], True))
-            if idx < len(p_chunks):
-                tasks.append(("purchase_cache", p_chunks[idx], False))
-
-        def upload_chunk_worker(table_name, chunk_data, is_sale):
-            nonlocal target_s_synced, target_p_synced, total_sale_all, total_purchase_all
-            turso_client.batch_insert_turso(table_name, chunk_data, chunk_size=500)
-
-            chunk_len = len(chunk_data)
-            table_label = "Sales" if is_sale else "Purchases"
-
-            with sync_lock:
-                if is_sale:
-                    total_sale_all += chunk_len
-                    target_s_synced += chunk_len
-                else:
-                    total_purchase_all += chunk_len
-                    target_p_synced += chunk_len
-
-                combined_synced = target_s_synced + target_p_synced
-                combined_total = max(1, total_s_count + total_p_count)
-                pct_now = sheet_base_pct + int(sheet_span * 0.35) + int((combined_synced / combined_total) * (sheet_span * 0.65))
-                pct_now = min(98, max(15, pct_now))
-
-                _supabase_sync_status["percent"] = pct_now
-                _supabase_sync_status["sale_synced"] = total_sale_all
-                _supabase_sync_status["purchase_synced"] = total_purchase_all
-                _supabase_sync_status["message"] = f"Saving '{target}' | Sales: {target_s_synced:,}/{total_s_count:,} | Purchases: {target_p_synced:,}/{total_p_count:,} ({pct_now}%)"
-
-        print(f"[TURSO SYNC] [{target}] Launching parallel upload: {len(s_chunks)} Sales chunks & {len(p_chunks)} Purchases chunks (500 rows/batch, 4 workers)...", flush=True)
-
-        with ThreadPoolExecutor(max_workers=4) as executor:
-            futures = [executor.submit(upload_chunk_worker, tbl, chk, is_s) for tbl, chk, is_s in tasks]
-            for fut in as_completed(futures):
                 try:
-                    fut.result()
-                except Exception as ex:
-                    print(f"[TURSO CHUNK ERROR] {target}: {ex}", flush=True)
+                    _stream_gviz_to_turso("SELECT E, AA, AB, AC, AL", True)
+                except Exception as err:
+                    print(f"[SYNC SALE ERROR] {target}: {err}", flush=True)
+                try:
+                    _stream_gviz_to_turso("SELECT AP, BH, BI, BJ WHERE BH IS NOT NULL", False)
+                except Exception as p_err:
+                    print(f"[SYNC PURCH ERROR] {target}: {p_err}", flush=True)
 
-        del s_chunks, p_chunks, tasks, sale_rows, purch_rows
+        if target_s_synced == 0 and target_p_synced == 0:
+            print(f"[TURSO SYNC] [{target}] [WARN] No data rows could be retrieved from sheet! Check permissions.", flush=True)
+
         gc.collect()
 
     # Automatically query and preserve all currently active sheets in database

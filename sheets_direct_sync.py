@@ -225,6 +225,125 @@ def read_sheet_sales_and_purchases_direct(spreadsheet_id, target_name):
 
     return sale_rows, purch_rows
 
+
+def _safe_num_cell(raw_val):
+    if raw_val is None or raw_val == '':
+        return 0.0
+    try:
+        return float(str(raw_val).replace(',', '').strip())
+    except ValueError:
+        return 0.0
+
+
+def iter_sheet_sales_and_purchases_direct_chunked(spreadsheet_id, target_name, row_batch_size=15000):
+    """
+    Stream Sales and Purchases in row slices (default 15,000 rows) fetching ONLY the 9
+    required columns (E, AA:AC, AL, AP, BH:BJ) instead of all 62 columns (A1:BJ).
+    Yields: (sale_slice, purch_slice, end_row, total_grid_rows)
+    """
+    service = get_sheets_service()
+    meta = service.spreadsheets().get(
+        spreadsheetId=spreadsheet_id,
+        fields="sheets.properties(title,gridProperties.rowCount)"
+    ).execute()
+
+    sheets = meta.get('sheets', [])
+    if not sheets:
+        return
+
+    chosen_sheet = sheets[0]
+    for s in sheets:
+        t = s['properties']['title']
+        if t == target_name or target_name in t:
+            chosen_sheet = s
+            break
+
+    sheet_title = chosen_sheet['properties']['title']
+    total_grid_rows = int(chosen_sheet['properties'].get('gridProperties', {}).get('rowCount', 0) or 0)
+    if total_grid_rows < 2:
+        return
+
+    # Detect header row from top 5 rows of AA only
+    hdr_res = service.spreadsheets().values().get(
+        spreadsheetId=spreadsheet_id,
+        range=f"'{sheet_title}'!AA1:AA5"
+    ).execute()
+    hdr_vals = hdr_res.get('values', [])
+    start_data_row = 2
+    for idx, r in enumerate(hdr_vals):
+        if r and 'UNIQUE ID' in str(r[0]).upper():
+            start_data_row = idx + 2
+            break
+
+    if start_data_row > total_grid_rows:
+        return
+
+    for start in range(start_data_row, total_grid_rows + 1, row_batch_size):
+        end = min(total_grid_rows, start + row_batch_size - 1)
+        res = service.spreadsheets().values().batchGet(
+            spreadsheetId=spreadsheet_id,
+            ranges=[
+                f"'{sheet_title}'!E{start}:E{end}",
+                f"'{sheet_title}'!AA{start}:AC{end}",
+                f"'{sheet_title}'!AL{start}:AL{end}",
+                f"'{sheet_title}'!AP{start}:AP{end}",
+                f"'{sheet_title}'!BH{start}:BJ{end}"
+            ]
+        ).execute()
+
+        val_ranges = res.get('valueRanges', [])
+        if all(not vr.get('values') for vr in val_ranges):
+            break
+
+        col_e = val_ranges[0].get('values', []) if len(val_ranges) > 0 else []
+        col_aa_ac = val_ranges[1].get('values', []) if len(val_ranges) > 1 else []
+        col_al = val_ranges[2].get('values', []) if len(val_ranges) > 2 else []
+        col_ap = val_ranges[3].get('values', []) if len(val_ranges) > 3 else []
+        col_bh_bj = val_ranges[4].get('values', []) if len(val_ranges) > 4 else []
+
+        sale_slice = []
+        seen_sale = set()
+        for i, row_aa in enumerate(col_aa_ac):
+            k = str(row_aa[0]).strip().upper() if row_aa and len(row_aa) > 0 else ''
+            if not k or k in seen_sale or 'UNIQUE' in k:
+                continue
+            seen_sale.add(k)
+            seller = str(col_e[i][0]).strip()[:150] if i < len(col_e) and col_e[i] else ''
+            qty = _safe_num_cell(row_aa[1] if len(row_aa) > 1 else 0)
+            rate = _safe_num_cell(row_aa[2] if len(row_aa) > 2 else 0)
+            state = str(col_al[i][0]).strip()[:50] if i < len(col_al) and col_al[i] else ''
+            sale_slice.append({
+                "key": k,
+                "seller_name": seller,
+                "qty": qty,
+                "rate": rate,
+                "state": state,
+                "sheet_name": target_name
+            })
+
+        purch_slice = []
+        seen_purch = set()
+        for i, row_bh in enumerate(col_bh_bj):
+            pk = str(row_bh[0]).strip().upper() if row_bh and len(row_bh) > 0 else ''
+            if not pk or pk in seen_purch or 'UNIQUE' in pk:
+                continue
+            seen_purch.add(pk)
+            pseller = str(col_ap[i][0]).strip()[:150] if i < len(col_ap) and col_ap[i] else ''
+            pqty = _safe_num_cell(row_bh[1] if len(row_bh) > 1 else 0)
+            prate = _safe_num_cell(row_bh[2] if len(row_bh) > 2 else 0)
+            purch_slice.append({
+                "key": pk,
+                "seller_name": pseller,
+                "qty": pqty,
+                "rate": prate,
+                "sheet_name": target_name
+            })
+
+        del res, val_ranges, col_e, col_aa_ac, col_al, col_ap, col_bh_bj, seen_sale, seen_purch
+        if sale_slice or purch_slice:
+            yield sale_slice, purch_slice, end, total_grid_rows
+
+
 def get_existing_unique_ids_fast(spreadsheet_id, tab_name):
     """Fetch existing Sale & Purchase unique IDs directly via Google Sheets API (Fast: < 1.5s)."""
     service = get_sheets_service()

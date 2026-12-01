@@ -307,32 +307,38 @@ def get_turso_live_counts():
     return 0, 0
 
 
-def batch_insert_turso(table_name, rows, chunk_size=500):
+def batch_insert_turso(table_name, rows, chunk_size=2500, pipeline_batch=5000):
     """
     Inserts a list of dicts into table_name using multi-row INSERT OR REPLACE.
-    Each dict should have: key, qty, rate, state, seller_name, sheet_name
+    Each SQL statement uses up to chunk_size (2,500 rows = 15,000 params, safely under
+    SQLite's 32,766 parameter limit), and up to pipeline_batch (5,000 rows) per HTTP call.
     """
     if not rows:
         return 0
 
     total_inserted = 0
-    for i in range(0, len(rows), chunk_size):
-        chunk = rows[i:i + chunk_size]
-        vals = []
-        args = []
-        for r in chunk:
-            vals.append("(?, ?, ?, ?, ?, ?)")
-            args.extend([
-                to_turso_val(r.get("key", "")),
-                to_turso_val(r.get("qty", 0)),
-                to_turso_val(r.get("rate", 0)),
-                to_turso_val(r.get("state", "")),
-                to_turso_val(r.get("seller_name", "")),
-                to_turso_val(r.get("sheet_name", ""))
-            ])
-        sql = f"INSERT OR REPLACE INTO {table_name} (key, qty, rate, state, seller_name, sheet_name) VALUES " + ",".join(vals)
-        execute_pipeline([{"sql": sql, "args": args}], timeout=30)
-        total_inserted += len(chunk)
+    for p_start in range(0, len(rows), pipeline_batch):
+        pipe_rows = rows[p_start:p_start + pipeline_batch]
+        stmts = []
+        for i in range(0, len(pipe_rows), chunk_size):
+            chunk = pipe_rows[i:i + chunk_size]
+            vals = []
+            args = []
+            for r in chunk:
+                vals.append("(?, ?, ?, ?, ?, ?)")
+                args.extend([
+                    to_turso_val(r.get("key", "")),
+                    to_turso_val(r.get("qty", 0)),
+                    to_turso_val(r.get("rate", 0)),
+                    to_turso_val(r.get("state", "")),
+                    to_turso_val(r.get("seller_name", "")),
+                    to_turso_val(r.get("sheet_name", ""))
+                ])
+            sql = f"INSERT OR REPLACE INTO {table_name} (key, qty, rate, state, seller_name, sheet_name) VALUES " + ",".join(vals)
+            stmts.append({"sql": sql, "args": args})
+        if stmts:
+            execute_pipeline(stmts, timeout=45)
+        total_inserted += len(pipe_rows)
     return total_inserted
 
 
