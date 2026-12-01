@@ -1823,7 +1823,7 @@ def _fetch_gviz_count_only(sid, gid, headers_req):
     """Fetch only row count via GViz (~50 bytes response, zero sheet download)."""
     try:
         count_url = f"https://docs.google.com/spreadsheets/d/{sid}/gviz/tq?tqx=out:csv&gid={gid}&tq=" + quote('select count(A)')
-        r = requests.get(count_url, headers=headers_req, timeout=8)
+        r = requests.get(count_url, headers=headers_req, timeout=3)
         if r.status_code == 200:
             c_reader = list(csv.reader(io.StringIO(r.text)))
             if len(c_reader) > 1 and c_reader[1]:
@@ -1836,7 +1836,7 @@ def _fetch_gviz_count_only(sid, gid, headers_req):
 def _fetch_gviz_range(sid, gid, from_row, to_row, headers_req):
     """Fetch only the requested row slice via GViz range CSV (e.g. 50 rows = ~20 KB)."""
     csv_url = f"https://docs.google.com/spreadsheets/d/{sid}/gviz/tq?tqx=out:csv&gid={gid}&range=A{from_row}:BR{to_row}"
-    r = requests.get(csv_url, headers=headers_req, timeout=12)
+    r = requests.get(csv_url, headers=headers_req, timeout=10)
     if r.status_code != 200:
         raise ValueError(f"Google Sheets returned HTTP {r.status_code}")
     return list(csv.reader(io.StringIO(r.text)))
@@ -1848,7 +1848,7 @@ def _get_sheet_headers_light(sid, gid, headers_req, use_direct=False, force=Fals
     now = time.time()
     if not force and cache_key in _sheet_headers_cache:
         entry = _sheet_headers_cache[cache_key]
-        if now - entry['timestamp'] < 60:
+        if now - entry['timestamp'] < 300:
             return entry['header_idx'], entry['headers']
 
     top_rows = []
@@ -1929,7 +1929,7 @@ def api_view_sheet_data():
             del _sheet_metadata_cache[cache_key]
         if not force_refresh and cache_key in _sheet_metadata_cache:
             c_time, c_data = _sheet_metadata_cache[cache_key]
-            if time.time() - c_time < 60:
+            if time.time() - c_time < 300:
                 response = jsonify(c_data)
                 response.headers.add("Access-Control-Allow-Origin", "*")
                 return response
@@ -2050,30 +2050,56 @@ def api_view_sheet_data():
             except Exception:
                 use_direct = False
 
-            header_idx, headers = _get_sheet_headers_light(sid, gid, headers_req, use_direct=use_direct, force=force_refresh)
-            # Offset data rows by header position (Row 1 headers -> data starts Row 2; Row 2 headers -> data starts Row 3)
-            actual_from = (header_idx + 2) if from_row <= 1 else (from_row + header_idx)
-            actual_to = actual_from + limit - 1
+            cache_key = f"{sid}_{gid}"
+            meta_cache_key = f"{fy}_{sid}"
 
-            page_data = []
-            if use_direct:
-                from sheets_direct_sync import read_sheet_page_direct
-                _, page_data = read_sheet_page_direct(sid, gid=gid, from_row=actual_from, to_row=actual_to)
+            if from_row <= 1 and not force_refresh and cache_key not in _sheet_headers_cache:
+                # Single combined fetch for Page 1 (headers + first page rows in 1 request!)
+                raw_top = []
+                if use_direct:
+                    from sheets_direct_sync import read_sheet_page_direct
+                    raw_top, _ = read_sheet_page_direct(sid, gid=gid, from_row=1, to_row=limit + 2)
+                else:
+                    raw_top = _fetch_gviz_range(sid, gid, 1, limit + 2, headers_req)
+
+                header_idx = _detect_header_idx(raw_top) if raw_top else 0
+                headers = raw_top[header_idx] if raw_top and header_idx < len(raw_top) else []
+                if headers:
+                    _sheet_headers_cache[cache_key] = {
+                        'timestamp': time.time(),
+                        'header_idx': header_idx,
+                        'headers': headers
+                    }
+                page_data = raw_top[header_idx + 1 : header_idx + 1 + limit] if raw_top else []
             else:
-                page_data = _fetch_gviz_range(sid, gid, actual_from, actual_to, headers_req)
+                header_idx, headers = _get_sheet_headers_light(sid, gid, headers_req, use_direct=use_direct, force=force_refresh)
+                actual_from = (header_idx + 2) if from_row <= 1 else (from_row + header_idx)
+                actual_to = actual_from + limit - 1
+
+                page_data = []
+                if use_direct:
+                    from sheets_direct_sync import read_sheet_page_direct
+                    _, page_data = read_sheet_page_direct(sid, gid=gid, from_row=actual_from, to_row=actual_to)
+                else:
+                    page_data = _fetch_gviz_range(sid, gid, actual_from, actual_to, headers_req)
 
             num_cols = len(headers) if headers else (len(page_data[0]) if page_data else 0)
             page_data = _pad_rows(page_data[:limit], num_cols)
 
             total_rows = int(args.get('totalRows') or data.get('totalRows') or 0)
             if total_rows <= 0:
-                try:
-                    t_s, t_p = turso_client.get_turso_sheet_counts(fy)
-                    total_rows = max(t_s, t_p)
-                except Exception:
-                    total_rows = 0
-                if total_rows <= 0:
-                    total_rows = _fetch_gviz_count_only(sid, gid, headers_req) or len(page_data)
+                # Reuse recent getMetadata count first (0ms, avoids slow GViz count timeout)
+                meta_cached = _sheet_metadata_cache.get(meta_cache_key)
+                if meta_cached and (time.time() - meta_cached[0] < 300):
+                    total_rows = int(meta_cached[1].get('totalRows') or 0)
+                else:
+                    try:
+                        t_s, t_p = turso_client.get_turso_sheet_counts(fy)
+                        total_rows = max(t_s, t_p)
+                    except Exception:
+                        total_rows = 0
+                    if total_rows <= 0:
+                        total_rows = _fetch_gviz_count_only(sid, gid, headers_req) or len(page_data)
 
             response = jsonify({
                 'success': True,

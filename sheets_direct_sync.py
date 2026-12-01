@@ -470,9 +470,10 @@ def read_sheet_page_direct(spreadsheet_id, gid=None, from_row=1, to_row=51):
                 target_tab = t['name']
                 break
     service = get_sheets_service()
-    ranges = [f"'{target_tab}'!A1:BR3"]
-    if from_row > 1 or to_row > 3:
-        ranges.append(f"'{target_tab}'!A{from_row}:BR{to_row}")
+    if from_row <= 1:
+        ranges = [f"'{target_tab}'!A1:BR{max(3, to_row)}"]
+    else:
+        ranges = [f"'{target_tab}'!A1:BR3", f"'{target_tab}'!A{from_row}:BR{to_row}"]
     res = service.spreadsheets().values().batchGet(
         spreadsheetId=spreadsheet_id,
         ranges=ranges

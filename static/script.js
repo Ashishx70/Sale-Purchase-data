@@ -494,6 +494,7 @@ async function fetchFySettingsFromServer() {
     } catch(e) {
 
         console.warn('[FY SETTINGS] Could not load server settings:', e);
+        refreshSheetDropdown();
 
     }
 
@@ -2148,10 +2149,6 @@ async function refreshSheetDropdown(forceRefresh = false) {
 
 }
 
-refreshSheetDropdown();
-
-
-
 function setActiveSheetTab(sheetName) {
 
     state.selectedSheet = sheetName;
@@ -2734,7 +2731,9 @@ async function loadSheetData(startRow, isRefresh = false) {
 
         const refreshParam = isRefresh ? '&refresh=1' : '';
 
-        const apiUrl = `/api/view-sheet-data?action=getData&fy=${encodeURIComponent(fy)}&sheetUrl=${encodeURIComponent(sheetUrl)}&gid=${curGid}&fromRow=${fromRow}&toRow=${toRow}&totalRows=${state.viewerTotalRows || 0}${refreshParam}`;
+        const knownTotal = state.viewerTotalRows || (curSheetObj && parseInt(curSheetObj.rows, 10)) || state.fyRowCounts[fy] || 0;
+
+        const apiUrl = `/api/view-sheet-data?action=getData&fy=${encodeURIComponent(fy)}&sheetUrl=${encodeURIComponent(sheetUrl)}&gid=${curGid}&fromRow=${fromRow}&toRow=${toRow}&totalRows=${knownTotal}${refreshParam}`;
 
         const ctrl = new AbortController();
 
@@ -2760,7 +2759,12 @@ async function loadSheetData(startRow, isRefresh = false) {
 
                 state.viewerAllRows = r.data || [];
 
-                if (r.totalRows > 0) state.viewerTotalRows = r.totalRows;
+                const serverTotal = parseInt(r.totalRows, 10) || 0;
+                if (serverTotal > 0 && !(knownTotal > serverTotal && serverTotal <= state.viewerRows.length)) {
+                    state.viewerTotalRows = serverTotal;
+                } else if (knownTotal > 0) {
+                    state.viewerTotalRows = knownTotal;
+                }
 
                 renderViewerTable();
 
@@ -3472,6 +3476,7 @@ if(syncBtn) syncBtn.addEventListener('click', openSyncModal);
 
 
 function openSyncModal() {
+    window._userPickedSyncSheet = false;
     const overlay = document.getElementById('sync-modal-overlay');
     if (overlay) overlay.classList.remove('hidden');
 
@@ -3662,6 +3667,7 @@ function toggleCustomSyncDropdown() {
 }
 
 function selectCustomSyncOption(sheetName, fy, url, rows) {
+    window._userPickedSyncSheet = true;
     const sel = document.getElementById('sync-sheet-select');
     if (sel) {
         sel.value = sheetName;
@@ -3790,8 +3796,8 @@ async function refreshSyncDropdown(silent = false) {
             const latestFy = getLatestConfiguredFY();
             const latestMatch = compiledSheets.find(s => s.fy === latestFy);
             let chosenVal = curVal;
-            // If current selected value is empty or points to the overloaded 2026-27, default to latest 2026-27-1
-            if (!chosenVal || chosenVal.endsWith('2026-27') || !compiledSheets.some(s => s.name === chosenVal)) {
+            // Respect the user's explicit selection; only default to latest partition if nothing valid is selected
+            if (!chosenVal || !compiledSheets.some(s => s.name === chosenVal)) {
                 chosenVal = latestMatch ? latestMatch.name : (compiledSheets[compiledSheets.length - 1]?.name || '');
             }
             renderCustomSyncDropdown(compiledSheets, chosenVal);
