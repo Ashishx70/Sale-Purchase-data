@@ -1799,54 +1799,82 @@ def save_fy_settings():
         response.headers.add("Access-Control-Allow-Origin", "*")
         return response, 500
 
-_SHEET_CSV_CACHE = {}  # key: (sid, gid) -> {"timestamp": float, "headers": list, "data": list}
+_sheet_headers_cache = {}  # key: "{sid}_{gid}" -> {"timestamp": float, "header_idx": int, "headers": list}
 
-def _fetch_sheet_raw_csv_cached(sid, gid, max_age_seconds=20, force=False):
-    """Fetch raw Google Sheet CSV via native export without GViz datatype coercion."""
+
+def _detect_header_idx(rows):
+    """Find the column-header row index among the top rows (handles Row 1 banner or Row 1 headers)."""
+    for idx, row in enumerate(rows[:4]):
+        if any('invoice' in str(c).lower() for c in row):
+            return idx
+    return 0
+
+
+def _pad_rows(rows, num_cols):
+    if num_cols <= 0:
+        return rows
+    for row_item in rows:
+        if len(row_item) < num_cols:
+            row_item.extend([''] * (num_cols - len(row_item)))
+    return rows
+
+
+def _fetch_gviz_count_only(sid, gid, headers_req):
+    """Fetch only row count via GViz (~50 bytes response, zero sheet download)."""
+    try:
+        count_url = f"https://docs.google.com/spreadsheets/d/{sid}/gviz/tq?tqx=out:csv&gid={gid}&tq=" + quote('select count(A)')
+        r = requests.get(count_url, headers=headers_req, timeout=8)
+        if r.status_code == 200:
+            c_reader = list(csv.reader(io.StringIO(r.text)))
+            if len(c_reader) > 1 and c_reader[1]:
+                return max(0, int(float(c_reader[1][0])) - 1)
+    except Exception as ce:
+        print(f"[GVIZ COUNT] Count query failed: {ce}", flush=True)
+    return 0
+
+
+def _fetch_gviz_range(sid, gid, from_row, to_row, headers_req):
+    """Fetch only the requested row slice via GViz range CSV (e.g. 50 rows = ~20 KB)."""
+    csv_url = f"https://docs.google.com/spreadsheets/d/{sid}/gviz/tq?tqx=out:csv&gid={gid}&range=A{from_row}:BR{to_row}"
+    r = requests.get(csv_url, headers=headers_req, timeout=12)
+    if r.status_code != 200:
+        raise ValueError(f"Google Sheets returned HTTP {r.status_code}")
+    return list(csv.reader(io.StringIO(r.text)))
+
+
+def _get_sheet_headers_light(sid, gid, headers_req, use_direct=False, force=False):
+    """Fetch and cache only the header row (A1:BR3) for a sheet (~1 KB)."""
     cache_key = f"{sid}_{gid}"
     now = time.time()
-    if not force and cache_key in _SHEET_CSV_CACHE:
-        entry = _SHEET_CSV_CACHE[cache_key]
-        if now - entry['timestamp'] < max_age_seconds:
-            return entry['headers'], entry['data']
+    if not force and cache_key in _sheet_headers_cache:
+        entry = _sheet_headers_cache[cache_key]
+        if now - entry['timestamp'] < 60:
+            return entry['header_idx'], entry['headers']
 
-    headers_req = {'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64)'}
-    export_url = f"https://docs.google.com/spreadsheets/d/{sid}/export?format=csv&gid={gid}"
-    r = requests.get(export_url, headers=headers_req, timeout=25)
-    if r.status_code != 200:
-        raise ValueError(f"Failed to fetch sheet from Google (HTTP {r.status_code})")
+    top_rows = []
+    if use_direct:
+        from sheets_direct_sync import read_sheet_page_direct
+        top_rows, _ = read_sheet_page_direct(sid, gid=gid, from_row=1, to_row=3)
+    else:
+        top_rows = _fetch_gviz_range(sid, gid, 1, 3, headers_req)
 
-    reader = list(csv.reader(io.StringIO(r.text)))
-    if not reader:
-        return [], []
-
-    # Detect header row: find row containing 'invoice' (case-insensitive)
-    header_idx = 0
-    for idx, row in enumerate(reader[:4]):
-        if any('invoice' in str(c).lower() for c in row):
-            header_idx = idx
-            break
-
-    headers = reader[header_idx]
-    data_rows = reader[header_idx + 1:]
-
-    num_cols = len(headers)
-    for row in data_rows:
-        if len(row) < num_cols:
-            row.extend([''] * (num_cols - len(row)))
-
-    _SHEET_CSV_CACHE[cache_key] = {
+    if not top_rows:
+        return 0, []
+    h_idx = _detect_header_idx(top_rows)
+    headers = top_rows[h_idx]
+    _sheet_headers_cache[cache_key] = {
         'timestamp': now,
-        'headers': headers,
-        'data': data_rows
+        'header_idx': h_idx,
+        'headers': headers
     }
-    return headers, data_rows
+    return h_idx, headers
+
 
 _sheet_metadata_cache = {}  # In-memory fast cache: { cache_key: (timestamp, data_dict) }
 
 @app.route('/api/view-sheet-data', methods=['GET', 'POST', 'OPTIONS'])
 def api_view_sheet_data():
-    """Direct, high-precision proxy for Google Sheet data viewing without requiring Google Apps Script."""
+    """Direct, low-memory proxy for Google Sheet viewing (Turso-first metadata + single-page slice)."""
     if request.method == 'OPTIONS':
         response = jsonify({"status": "Success"})
         response.headers.add("Access-Control-Allow-Origin", "*")
@@ -1872,11 +1900,9 @@ def api_view_sheet_data():
         if not sheet_url:
             sheet_url = DEFAULT_SHEET_URLS.get(fy, DEFAULT_SHEET_URLS.get(latest_fy, ''))
 
-    # Extract spreadsheetId
     match = re.search(r'/spreadsheets/d/([a-zA-Z0-9-_]+)', sheet_url)
     sid = match.group(1) if match else ''
 
-    # Extract gid from URL if present and gid was 0 or not given
     gid_match = re.search(r'[#?&]gid=([0-9]+)', sheet_url)
     if gid_match and (not gid or gid == '0'):
         gid = gid_match.group(1)
@@ -1886,7 +1912,6 @@ def api_view_sheet_data():
         response.headers.add("Access-Control-Allow-Origin", "*")
         return response, 400
 
-    # Auto-persist sheet_url in fy_settings if missing
     try:
         urls, current_sheet_urls = load_fy_all_settings()
         if fy not in current_sheet_urls or current_sheet_urls[fy] != sheet_url:
@@ -1904,14 +1929,23 @@ def api_view_sheet_data():
             del _sheet_metadata_cache[cache_key]
         if not force_refresh and cache_key in _sheet_metadata_cache:
             c_time, c_data = _sheet_metadata_cache[cache_key]
-            if time.time() - c_time < 60:  # 1 minute in-memory fast TTL
+            if time.time() - c_time < 60:
                 response = jsonify(c_data)
                 response.headers.add("Access-Control-Allow-Origin", "*")
                 return response
 
-        # Fast path 1: If Apps Script is configured for this FY (e.g. 2025-26, 2026-27), query it directly
         urls_map, _ = load_fy_all_settings()
         as_url = urls_map.get(fy, '').strip()
+
+        # Fast path 1: Turso count check first (0 Google Sheet load if already synced in Turso)
+        turso_rows = 0
+        try:
+            t_s, t_p = turso_client.get_turso_sheet_counts(fy)
+            turso_rows = max(t_s, t_p)
+        except Exception:
+            turso_rows = 0
+
+        # Fast path 2: Apps Script metadata (~1 KB)
         if as_url:
             try:
                 as_res = requests.get(f"{as_url}?action=getSheetNames", headers=headers_req, timeout=6)
@@ -1923,10 +1957,12 @@ def api_view_sheet_data():
                         for s in sheets:
                             raw_s_rows = int(s.get('rows', 0) or 0)
                             s_rows = max(0, raw_s_rows - 2 if raw_s_rows > 2 else 0)
+                            if turso_rows > 0 and s_rows == 0:
+                                s_rows = turso_rows
                             s['rows'] = s_rows
                             if s_rows > m_rows:
                                 m_rows = s_rows
-                        as_json['totalRows'] = m_rows
+                        as_json['totalRows'] = max(m_rows, turso_rows)
                         _sheet_metadata_cache[cache_key] = (time.time(), as_json)
                         response = jsonify(as_json)
                         response.headers.add("Access-Control-Allow-Origin", "*")
@@ -1934,43 +1970,53 @@ def api_view_sheet_data():
             except Exception as ae:
                 print(f"[VIEW SHEET META] Apps script fast path fallback: {ae}", flush=True)
 
-        # Fast path 2: For direct sheets without Apps Script (e.g. 2026-27-1), fetch metadata
-        total_rows = 0
-        try:
-            _, raw_data = _fetch_sheet_raw_csv_cached(sid, gid, force=force_refresh)
-            total_rows = max(0, len(raw_data) - 2 if len(raw_data) > 2 else 0)
-        except Exception as ce:
-            print(f"[VIEW SHEET META] Raw export load failed: {ce}", flush=True)
-
+        # Fast path 3: Direct API v4 metadata (tab names + col A count only)
         sheets_list = []
+        total_rows = turso_rows
         try:
-            edit_url = f"https://docs.google.com/spreadsheets/d/{sid}/edit"
-            res = requests.get(edit_url, headers=headers_req, timeout=10)
-            if res.status_code == 200:
-                html = res.text
-                match = re.search(r'bootstrapData\s*=\s*({.+?});', html)
-                if not match:
-                    match = re.search(r'var\s+bootstrapData\s*=\s*({.+?});', html)
-                if match:
-                    bdata = json.loads(match.group(1))
-                    topsnapshot = bdata.get('changes', {}).get('topsnapshot', [])
-                    for item in topsnapshot:
-                        if isinstance(item, list) and len(item) >= 2:
-                            payload_str = item[1]
-                            if isinstance(payload_str, str) and payload_str.startswith('['):
-                                inner = json.loads(payload_str)
-                                if isinstance(inner, list) and len(inner) >= 4:
-                                    s_gid = str(inner[2])
-                                    props_list = inner[3]
-                                    if isinstance(props_list, list) and len(props_list) > 0:
-                                        p_dict = props_list[0]
-                                        if isinstance(p_dict, dict) and '1' in p_dict:
-                                            tb = p_dict['1']
-                                            if isinstance(tb, list) and len(tb) > 0 and len(tb[0]) >= 3:
-                                                s_title = tb[0][2]
-                                                sheets_list.append({"name": s_title, "gid": s_gid, "rows": total_rows})
-        except Exception as se:
-            print(f"[VIEW SHEET META] Sheet tabs extraction failed: {se}", flush=True)
+            from sheets_direct_sync import is_direct_sync_available, get_sheet_tabs_metadata_direct
+            if is_direct_sync_available():
+                d_sheets, d_rows = get_sheet_tabs_metadata_direct(sid, gid=gid, force=force_refresh)
+                if d_sheets:
+                    sheets_list = d_sheets
+                    if total_rows <= 0:
+                        total_rows = d_rows
+        except Exception as de:
+            print(f"[VIEW SHEET META] Direct API metadata fallback: {de}", flush=True)
+
+        # Fast path 4: GViz count(A) (~50 bytes) + /edit tab extraction (when Turso & Direct API had no count)
+        if total_rows <= 0:
+            total_rows = _fetch_gviz_count_only(sid, gid, headers_req)
+
+        if not sheets_list:
+            try:
+                edit_url = f"https://docs.google.com/spreadsheets/d/{sid}/edit"
+                res = requests.get(edit_url, headers=headers_req, timeout=10)
+                if res.status_code == 200:
+                    html = res.text
+                    match = re.search(r'bootstrapData\s*=\s*({.+?});', html)
+                    if not match:
+                        match = re.search(r'var\s+bootstrapData\s*=\s*({.+?});', html)
+                    if match:
+                        bdata = json.loads(match.group(1))
+                        topsnapshot = bdata.get('changes', {}).get('topsnapshot', [])
+                        for item in topsnapshot:
+                            if isinstance(item, list) and len(item) >= 2:
+                                payload_str = item[1]
+                                if isinstance(payload_str, str) and payload_str.startswith('['):
+                                    inner = json.loads(payload_str)
+                                    if isinstance(inner, list) and len(inner) >= 4:
+                                        s_gid = str(inner[2])
+                                        props_list = inner[3]
+                                        if isinstance(props_list, list) and len(props_list) > 0:
+                                            p_dict = props_list[0]
+                                            if isinstance(p_dict, dict) and '1' in p_dict:
+                                                tb = p_dict['1']
+                                                if isinstance(tb, list) and len(tb) > 0 and len(tb[0]) >= 3:
+                                                    s_title = tb[0][2]
+                                                    sheets_list.append({"name": s_title, "gid": s_gid, "rows": total_rows})
+            except Exception as se:
+                print(f"[VIEW SHEET META] Sheet tabs extraction failed: {se}", flush=True)
 
         if not sheets_list:
             sheets_list = [{"name": f"AJ&MY&FK SALE-PURCHASE {fy}", "gid": gid or "0", "rows": total_rows}]
@@ -1990,27 +2036,44 @@ def api_view_sheet_data():
         response.headers.add("Access-Control-Allow-Origin", "*")
         return response
 
-    # Handle action: getData
+    # Handle action: getData (ONLY fetch requested page slice, never whole sheet!)
     if action == 'getData':
         try:
-            headers, data_rows = _fetch_sheet_raw_csv_cached(sid, gid, force=force_refresh)
-            total_rows = len(data_rows)
+            from_row = int(args.get('fromRow') or data.get('fromRow') or 1)
+            to_row = int(args.get('toRow') or data.get('toRow') or (from_row + 49))
+            limit = int(args.get('limit') or data.get('limit') or max(1, to_row - from_row + (0 if from_row == 1 else 1)))
 
-            limit = int(args.get('limit') or data.get('limit') or 50)
-            start = -1
-            if 'start' in args or 'start' in data:
-                start = int(args.get('start') or data.get('start') or 0)
-            elif 'fromRow' in args or 'fromRow' in data:
-                from_row = int(args.get('fromRow') or data.get('fromRow') or 1)
-                start = max(0, from_row - (2 if from_row > 1 else 1))
+            use_direct = False
+            try:
+                from sheets_direct_sync import is_direct_sync_available
+                use_direct = is_direct_sync_available()
+            except Exception:
+                use_direct = False
+
+            header_idx, headers = _get_sheet_headers_light(sid, gid, headers_req, use_direct=use_direct, force=force_refresh)
+            # Offset data rows by header position (Row 1 headers -> data starts Row 2; Row 2 headers -> data starts Row 3)
+            actual_from = (header_idx + 2) if from_row <= 1 else (from_row + header_idx)
+            actual_to = actual_from + limit - 1
+
+            page_data = []
+            if use_direct:
+                from sheets_direct_sync import read_sheet_page_direct
+                _, page_data = read_sheet_page_direct(sid, gid=gid, from_row=actual_from, to_row=actual_to)
             else:
-                p = max(0, int(args.get('page') or 0))
-                start = p * limit
+                page_data = _fetch_gviz_range(sid, gid, actual_from, actual_to, headers_req)
 
-            if start < 0:
-                start = 0
+            num_cols = len(headers) if headers else (len(page_data[0]) if page_data else 0)
+            page_data = _pad_rows(page_data[:limit], num_cols)
 
-            page_data = data_rows[start : start + limit]
+            total_rows = int(args.get('totalRows') or data.get('totalRows') or 0)
+            if total_rows <= 0:
+                try:
+                    t_s, t_p = turso_client.get_turso_sheet_counts(fy)
+                    total_rows = max(t_s, t_p)
+                except Exception:
+                    total_rows = 0
+                if total_rows <= 0:
+                    total_rows = _fetch_gviz_count_only(sid, gid, headers_req) or len(page_data)
 
             response = jsonify({
                 'success': True,
@@ -2026,7 +2089,7 @@ def api_view_sheet_data():
             response.headers.add("Access-Control-Allow-Origin", "*")
             return response, 500
 
-    # Handle action: search
+    # Handle action: search (Apps Script textFinder or streaming line-by-line, 0 full-sheet RAM cache)
     if action == 'search':
         try:
             if not query:
@@ -2034,9 +2097,58 @@ def api_view_sheet_data():
                 response.headers.add("Access-Control-Allow-Origin", "*")
                 return response
 
-            headers, data_rows = _fetch_sheet_raw_csv_cached(sid, gid, force=force_refresh)
+            urls_map, _ = load_fy_all_settings()
+            as_url = urls_map.get(fy, '').strip()
+            sheet_name_arg = args.get('sheetName') or data.get('sheetName') or ''
+            if as_url and sheet_name_arg:
+                try:
+                    sr = requests.get(
+                        f"{as_url}?action=searchSheetData&sheetName={quote(sheet_name_arg)}&query={quote(query)}&maxResults=200",
+                        headers=headers_req,
+                        timeout=20
+                    )
+                    if sr.status_code == 200:
+                        sjson = sr.json()
+                        if sjson.get('success'):
+                            response = jsonify(sjson)
+                            response.headers.add("Access-Control-Allow-Origin", "*")
+                            return response
+                except Exception as as_se:
+                    print(f"[VIEW SHEET SEARCH] Apps Script fallback: {as_se}", flush=True)
+
+            # Streaming CSV scan with 200-match cap (never buffers full sheet in RAM)
+            export_url = f"https://docs.google.com/spreadsheets/d/{sid}/export?format=csv&gid={gid}"
             q_lower = query.lower()
-            matched = [r_item for r_item in data_rows if any(q_lower in str(cell).lower() for cell in r_item)][:200]
+            headers = []
+            matched = []
+            top_buf = []
+            header_idx = None
+            with requests.get(export_url, headers=headers_req, timeout=25, stream=True) as r:
+                if r.status_code != 200:
+                    raise ValueError(f"Google Sheets returned HTTP {r.status_code}")
+                line_iter = (line for line in r.iter_lines(decode_unicode=True) if line is not None)
+                reader = csv.reader(line_iter)
+                for idx, row_item in enumerate(reader):
+                    if header_idx is None:
+                        top_buf.append(row_item)
+                        if any('invoice' in str(c).lower() for c in row_item):
+                            header_idx = idx
+                            headers = row_item
+                        elif idx >= 3:
+                            header_idx = _detect_header_idx(top_buf)
+                            headers = top_buf[header_idx]
+                            for prev_r in top_buf[header_idx + 1:]:
+                                if any(q_lower in str(cell).lower() for cell in prev_r):
+                                    matched.append(prev_r)
+                        continue
+                    if any(q_lower in str(cell).lower() for cell in row_item):
+                        matched.append(row_item)
+                        if len(matched) >= 200:
+                            break
+
+            if headers is None:
+                headers = []
+            matched = _pad_rows(matched, len(headers))
 
             response = jsonify({
                 'success': True,
@@ -5510,61 +5622,6 @@ def prepare_sync():
             print("[SYNC PREPARE ERROR] [FAIL] Target Sheet Name is required", flush=True)
             return jsonify({'error': 'Target Sheet Name is required'}), 400
             
-        existing_sale_ids = set()
-        existing_purchase_ids = set()
-        
-        sheet_sale_count = 0
-        sheet_purchase_count = 0
-        
-        is_direct = False
-        if mode == 'append':
-            try:
-                from sheets_direct_sync import is_direct_sync_available, get_spreadsheet_id_for_target, get_existing_unique_ids_fast
-                if is_direct_sync_available():
-                    sid = get_spreadsheet_id_for_target(sheet_name, web_app_url)
-                    if sid:
-                        print(f"[DIRECT SYNC] Fetching existing unique IDs via Google Sheets API v4 (SID: {sid})...", flush=True)
-                        ids_data = get_existing_unique_ids_fast(sid, sheet_name)
-                        existing_sale_ids = ids_data['sale_ids']
-                        existing_purchase_ids = ids_data['purchase_ids']
-                        sheet_sale_count = ids_data['sale_count']
-                        sheet_purchase_count = ids_data['purchase_count']
-                        is_direct = True
-                        print(f"[DIRECT SYNC] Fast IDs fetch complete: {len(existing_sale_ids)} sales, {len(existing_purchase_ids)} purchases.", flush=True)
-            except Exception as dir_err:
-                print(f"[DIRECT SYNC] Note on fast unique IDs fetch: {dir_err}", flush=True)
-
-            if not is_direct:
-                try:
-                    # Fallback to Google Sheets Web App
-                    from urllib.parse import quote
-                    url = f"{web_app_url}?action=getExistingUniqueIds&sheetName={quote(sheet_name)}"
-                    res = requests.get(url, allow_redirects=False, timeout=120)
-                    if res.status_code in [302, 307, 308]:
-                        redirect_url = res.headers.get('Location')
-                        res = requests.get(redirect_url, timeout=120)
-                    
-                    if res.status_code == 200:
-                        res_data = res.json()
-                        if res_data.get('success'):
-                            existing_sale_ids = set(str(uid) for uid in res_data.get('saleIds', []))
-                            existing_purchase_ids = set(str(uid) for uid in res_data.get('purchaseIds', []))
-                            sheet_sale_count = int(res_data.get('saleCount', len(existing_sale_ids)))
-                            sheet_purchase_count = int(res_data.get('purchaseCount', len(existing_purchase_ids)))
-                except Exception as e:
-                    print(f"Error fetching unique IDs from sheet: {str(e)}", flush=True)
-                    # Fallback: check SQLite cache
-                    try:
-                        cache_conn = sqlite3.connect(_CACHE_DB_PATH)
-                        cache_cursor = cache_conn.cursor()
-                        cache_cursor.execute("SELECT key FROM sale_cache WHERE sheet_name = ?", (sheet_name,))
-                        existing_sale_ids = {str(r[0]) for r in cache_cursor.fetchall()}
-                        cache_cursor.execute("SELECT key FROM purchase_cache WHERE sheet_name = ?", (sheet_name,))
-                        existing_purchase_ids = {str(r[0]) for r in cache_cursor.fetchall()}
-                        cache_conn.close()
-                    except Exception as cache_err:
-                        print(f"Fallback cache query failed: {str(cache_err)}", flush=True)
-                    
         conn = get_db_connection()
         cursor = conn.cursor()
 
@@ -5573,6 +5630,80 @@ def prepare_sync():
         original_sale_count = cursor.fetchone()[0]
         cursor.execute("SELECT COUNT(*) FROM purchase")
         original_purchase_count = cursor.fetchone()[0]
+
+        existing_sale_ids = set()
+        existing_purchase_ids = set()
+
+        sheet_sale_count = 0
+        sheet_purchase_count = 0
+
+        used_turso = False
+        is_direct = False
+        if mode == 'append':
+            # 1. Turso First: If Turso has rows for this sheet, check ONLY local keys against Turso (0 sheet download!)
+            try:
+                t_s_cnt, t_p_cnt = turso_client.get_turso_sheet_counts(sheet_name)
+                if t_s_cnt > 0 or t_p_cnt > 0:
+                    local_s_keys = [r[0] for r in cursor.execute("SELECT sale_unique_id FROM sale") if r[0]]
+                    local_p_keys = [r[0] for r in cursor.execute("SELECT purchase_unique_id FROM purchase") if r[0]]
+                    existing_sale_ids = turso_client.find_existing_keys_in_turso(local_s_keys, is_sale=True)
+                    existing_purchase_ids = turso_client.find_existing_keys_in_turso(local_p_keys, is_sale=False)
+                    sheet_sale_count = t_s_cnt
+                    sheet_purchase_count = t_p_cnt
+                    used_turso = True
+                    del local_s_keys, local_p_keys
+                    print(f"[TURSO SYNC PREPARE] Checked against Turso ({t_s_cnt} sales, {t_p_cnt} purchases): matched {len(existing_sale_ids)} sale dups, {len(existing_purchase_ids)} purchase dups.", flush=True)
+            except Exception as turso_err:
+                print(f"[TURSO SYNC PREPARE] Turso check failed, falling back to Google Sheet: {turso_err}", flush=True)
+
+            # 2. Google Sheet Fallback (when Turso is empty for this sheet)
+            if not used_turso:
+                try:
+                    from sheets_direct_sync import is_direct_sync_available, get_spreadsheet_id_for_target, get_existing_unique_ids_fast
+                    if is_direct_sync_available():
+                        sid = get_spreadsheet_id_for_target(sheet_name, web_app_url)
+                        if sid:
+                            print(f"[DIRECT SYNC] Fetching existing unique IDs via Google Sheets API v4 (SID: {sid})...", flush=True)
+                            ids_data = get_existing_unique_ids_fast(sid, sheet_name)
+                            existing_sale_ids = ids_data['sale_ids']
+                            existing_purchase_ids = ids_data['purchase_ids']
+                            sheet_sale_count = ids_data['sale_count']
+                            sheet_purchase_count = ids_data['purchase_count']
+                            is_direct = True
+                            print(f"[DIRECT SYNC] Fast IDs fetch complete: {len(existing_sale_ids)} sales, {len(existing_purchase_ids)} purchases.", flush=True)
+                except Exception as dir_err:
+                    print(f"[DIRECT SYNC] Note on fast unique IDs fetch: {dir_err}", flush=True)
+
+                if not is_direct:
+                    try:
+                        # Fallback to Google Sheets Web App
+                        from urllib.parse import quote
+                        url = f"{web_app_url}?action=getExistingUniqueIds&sheetName={quote(sheet_name)}"
+                        res = requests.get(url, allow_redirects=False, timeout=120)
+                        if res.status_code in [302, 307, 308]:
+                            redirect_url = res.headers.get('Location')
+                            res = requests.get(redirect_url, timeout=120)
+
+                        if res.status_code == 200:
+                            res_data = res.json()
+                            if res_data.get('success'):
+                                existing_sale_ids = set(str(uid) for uid in res_data.get('saleIds', []))
+                                existing_purchase_ids = set(str(uid) for uid in res_data.get('purchaseIds', []))
+                                sheet_sale_count = int(res_data.get('saleCount', len(existing_sale_ids)))
+                                sheet_purchase_count = int(res_data.get('purchaseCount', len(existing_purchase_ids)))
+                    except Exception as e:
+                        print(f"Error fetching unique IDs from sheet: {str(e)}", flush=True)
+                        # Fallback: check SQLite cache
+                        try:
+                            cache_conn = sqlite3.connect(_CACHE_DB_PATH)
+                            cache_cursor = cache_conn.cursor()
+                            cache_cursor.execute("SELECT key FROM sale_cache WHERE sheet_name = ?", (sheet_name,))
+                            existing_sale_ids = {str(r[0]) for r in cache_cursor.fetchall()}
+                            cache_cursor.execute("SELECT key FROM purchase_cache WHERE sheet_name = ?", (sheet_name,))
+                            existing_purchase_ids = {str(r[0]) for r in cache_cursor.fetchall()}
+                            cache_conn.close()
+                        except Exception as cache_err:
+                            print(f"Fallback cache query failed: {str(cache_err)}", flush=True)
 
         def _populate_sync_temp_sql(src_table, temp_table, keys, uid_col, existing_ids, existing_count):
             conn.execute(f"DROP TABLE IF EXISTS {temp_table}")
@@ -5586,7 +5717,7 @@ def prepare_sync():
                 conn.execute("BEGIN TRANSACTION")
                 conn.executemany(
                     "INSERT OR IGNORE INTO _tmp_existing_uids (uid) VALUES (?)",
-                    ((u,) for u in existing_ids)
+                    ((str(u).strip().upper(),) for u in existing_ids if u)
                 )
                 conn.commit()
                 existing_ids.clear()
@@ -5595,7 +5726,7 @@ def prepare_sync():
                     f"INSERT INTO {temp_table} ({all_cols}) "
                     f"SELECT (? + ROW_NUMBER() OVER (ORDER BY s.no ASC)), {other_s_cols} "
                     f"FROM {src_table} s "
-                    f"LEFT JOIN _tmp_existing_uids e ON TRIM(s.{uid_col}) = e.uid "
+                    f"LEFT JOIN _tmp_existing_uids e ON UPPER(TRIM(s.{uid_col})) = e.uid "
                     f"WHERE e.uid IS NULL "
                     f"ORDER BY s.no ASC",
                     (existing_count,)

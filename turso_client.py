@@ -372,6 +372,81 @@ def query_turso_lookup(keys, is_sale=True, chunk_size=300):
     return mapping
 
 
+def _sheet_name_candidates(sheet_or_fy):
+    """Build exact sheet_name candidates (e.g. '2026-27' and 'AJ&MY&FK SALE-PURCHASE 2026-27')."""
+    import re
+    raw = str(sheet_or_fy or "").strip()
+    if not raw:
+        return []
+    candidates = [raw]
+    m = re.search(r'(\d{4}-\d{2}(?:-\d+)?)', raw)
+    if m:
+        fy_tok = m.group(1)
+        if fy_tok not in candidates:
+            candidates.append(fy_tok)
+        full_tok = f"AJ&MY&FK SALE-PURCHASE {fy_tok}"
+        if full_tok not in candidates:
+            candidates.append(full_tok)
+    return candidates
+
+
+def get_turso_sheet_counts(sheet_or_fy):
+    """Return (sale_count, purchase_count) in Turso for a given sheet/FY, or (0, 0) if empty/unavailable."""
+    candidates = _sheet_name_candidates(sheet_or_fy)
+    if not candidates:
+        return 0, 0
+    try:
+        placeholders = ",".join(["?"] * len(candidates))
+        args = [to_turso_val(c) for c in candidates]
+        stmts = [
+            {"sql": f"SELECT COUNT(*) as cnt FROM sale_cache WHERE sheet_name IN ({placeholders})", "args": args},
+            {"sql": f"SELECT COUNT(*) as cnt FROM purchase_cache WHERE sheet_name IN ({placeholders})", "args": args},
+        ]
+        results = execute_pipeline(stmts, timeout=8)
+        if len(results) >= 2:
+            s_rows = parse_turso_rows(results[0])
+            p_rows = parse_turso_rows(results[1])
+            s_cnt = int(s_rows[0].get("cnt", 0)) if s_rows else 0
+            p_cnt = int(p_rows[0].get("cnt", 0)) if p_rows else 0
+            return s_cnt, p_cnt
+    except Exception as e:
+        print(f"[TURSO SHEET COUNT ERR]: {e}", flush=True)
+    return 0, 0
+
+
+def find_existing_keys_in_turso(keys, is_sale=True, chunk_size=400):
+    """Return the subset of uppercase keys that already exist in Turso sale_cache/purchase_cache."""
+    if not keys:
+        return set()
+
+    from concurrent.futures import ThreadPoolExecutor
+    table = "sale_cache" if is_sale else "purchase_cache"
+    clean_keys = list({str(k).strip().upper() for k in keys if k})
+    if not clean_keys:
+        return set()
+
+    chunks = [clean_keys[i:i + chunk_size] for i in range(0, len(clean_keys), chunk_size)]
+
+    def _query_chunk(chunk):
+        placeholders = ",".join(["?"] * len(chunk))
+        sql = f"SELECT key FROM {table} WHERE key IN ({placeholders})"
+        args = [to_turso_val(k) for k in chunk]
+        found = set()
+        results = execute_pipeline([{"sql": sql, "args": args}], timeout=15)
+        if results:
+            for row in parse_turso_rows(results[0]):
+                k = str(row.get("key", "")).strip().upper()
+                if k:
+                    found.add(k)
+        return found
+
+    existing = set()
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        for res_set in pool.map(_query_chunk, chunks):
+            existing.update(res_set)
+    return existing
+
+
 _usage_cache = {
     "timestamp": 0,
     "data": None

@@ -402,3 +402,82 @@ def sync_batch_direct_api(spreadsheet_id, tab_name, sale_rows_2d, purchase_rows_
         'nextSaleStartRow': next_sale_start,
         'nextPurchaseStartRow': next_purchase_start
     }
+
+
+_sheet_tabs_cache = {}
+
+
+def _get_spreadsheet_tabs_cached(spreadsheet_id, force=False):
+    """Fetch sheet tab titles and sheetIds (gid) with a short 60s cache."""
+    import time
+    now = time.time()
+    if not force and spreadsheet_id in _sheet_tabs_cache:
+        ts, tabs = _sheet_tabs_cache[spreadsheet_id]
+        if now - ts < 60:
+            return tabs
+    service = get_sheets_service()
+    meta = service.spreadsheets().get(
+        spreadsheetId=spreadsheet_id,
+        fields="sheets.properties(sheetId,title,gridProperties.rowCount)"
+    ).execute()
+    tabs = []
+    for s in meta.get('sheets', []):
+        props = s.get('properties', {})
+        tabs.append({
+            'gid': str(props.get('sheetId', '0')),
+            'name': props.get('title', ''),
+            'grid_rows': int(props.get('gridProperties', {}).get('rowCount', 0) or 0)
+        })
+    _sheet_tabs_cache[spreadsheet_id] = (now, tabs)
+    return tabs
+
+
+def get_sheet_tabs_metadata_direct(spreadsheet_id, gid=None, force=False):
+    """Get sheet tab names and accurate data row count via Column A only (low RAM)."""
+    tabs = _get_spreadsheet_tabs_cached(spreadsheet_id, force=force)
+    if not tabs:
+        return [], 0
+    service = get_sheets_service()
+    target_tab = tabs[0]
+    if gid is not None:
+        for t in tabs:
+            if t['gid'] == str(gid):
+                target_tab = t
+                break
+    res = service.spreadsheets().values().get(
+        spreadsheetId=spreadsheet_id,
+        range=f"'{target_tab['name']}'!A:A"
+    ).execute()
+    col_a = res.get('values', [])
+    non_empty = sum(1 for r in col_a if r and str(r[0]).strip())
+    data_rows = max(0, non_empty - 1)
+    sheets_out = [
+        {'name': t['name'], 'gid': t['gid'], 'rows': data_rows if t['gid'] == target_tab['gid'] else max(0, t['grid_rows'] - 2)}
+        for t in tabs
+    ]
+    return sheets_out, data_rows
+
+
+def read_sheet_page_direct(spreadsheet_id, gid=None, from_row=1, to_row=51):
+    """Read ONLY header rows (1..3) and requested page rows (from_row..to_row) via Sheets API v4."""
+    tabs = _get_spreadsheet_tabs_cached(spreadsheet_id)
+    if not tabs:
+        return [], []
+    target_tab = tabs[0]['name']
+    if gid is not None:
+        for t in tabs:
+            if t['gid'] == str(gid):
+                target_tab = t['name']
+                break
+    service = get_sheets_service()
+    ranges = [f"'{target_tab}'!A1:BR3"]
+    if from_row > 1 or to_row > 3:
+        ranges.append(f"'{target_tab}'!A{from_row}:BR{to_row}")
+    res = service.spreadsheets().values().batchGet(
+        spreadsheetId=spreadsheet_id,
+        ranges=ranges
+    ).execute()
+    val_ranges = res.get('valueRanges', [])
+    top_rows = val_ranges[0].get('values', []) if len(val_ranges) >= 1 else []
+    page_rows = val_ranges[1].get('values', []) if len(val_ranges) >= 2 else []
+    return top_rows, page_rows
