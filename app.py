@@ -14,6 +14,7 @@ if hasattr(sys.stderr, 'reconfigure'):
 import os
 import sqlite3
 import io
+import gzip
 import time
 import math
 import json
@@ -35,11 +36,43 @@ from openpyxl.utils import get_column_letter
 app = Flask(__name__)
 app.config['MAX_CONTENT_LENGTH'] = 250 * 1024 * 1024  # 250MB max upload
 
+_COMPRESSIBLE_MIMETYPES = frozenset({
+    'text/html',
+    'text/css',
+    'text/plain',
+    'text/csv',
+    'application/json',
+    'application/javascript',
+    'text/javascript',
+})
+
+
 @app.after_request
 def add_header(response):
-    response.headers['Cache-Control'] = 'no-cache, no-store, must-revalidate'
-    response.headers['Pragma'] = 'no-cache'
-    response.headers['Expires'] = '0'
+    if request.path.startswith('/static/'):
+        response.headers['Cache-Control'] = 'public, max-age=86400'
+    else:
+        response.headers['Cache-Control'] = 'no-cache, no-store, must-revalidate'
+        response.headers['Pragma'] = 'no-cache'
+        response.headers['Expires'] = '0'
+
+    # Gzip-compress eligible text/JSON responses when client supports gzip
+    if (
+        200 <= response.status_code < 300
+        and not response.direct_passthrough
+        and 'Content-Encoding' not in response.headers
+        and response.mimetype in _COMPRESSIBLE_MIMETYPES
+        and 'gzip' in request.headers.get('Accept-Encoding', '').lower()
+    ):
+        data = response.get_data()
+        if data and len(data) >= 512:
+            compressed = gzip.compress(data, compresslevel=6)
+            if len(compressed) < len(data):
+                response.set_data(compressed)
+                response.headers['Content-Encoding'] = 'gzip'
+                response.headers['Content-Length'] = str(len(compressed))
+                response.headers.add('Vary', 'Accept-Encoding')
+
     return response
 
 
@@ -3201,7 +3234,7 @@ def _supabase_ttl_auto_cleaner():
 def get_supabase_live_counts():
     return turso_client.get_turso_live_counts()
 
-def sync_selected_sheets_worker(selected_sheets, clear_first=False):
+def sync_selected_sheets_worker(selected_sheets, clear_first=False, force_full=False):
     global _supabase_sync_status
     import csv, io, urllib.parse
     from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -3222,43 +3255,86 @@ def sync_selected_sheets_worker(selected_sheets, clear_first=False):
         
     total_sale_all = 0
     total_purchase_all = 0
+    total_skipped_all = 0
     num_sheets = max(1, len(selected_sheets))
-    print(f"[TURSO SYNC] Starting data sync to Turso (5GB Cloud) for {num_sheets} sheet(s): {selected_sheets}", flush=True)
+    print(f"[TURSO SYNC] Starting diff-based sync to Turso for {num_sheets} sheet(s): {selected_sheets} (force_full={force_full})", flush=True)
+
+    def _filter_diff_slice(rows, existing_hashes, seen_keys, is_sale, track_seen):
+        """Return only new or modified rows based on CRC32 fingerprint."""
+        if not rows:
+            return [], 0
+        filtered = []
+        skipped = 0
+        for row in rows:
+            k = str(row.get("key") or "").strip().upper()
+            if not k:
+                continue
+            if track_seen:
+                seen_keys.add(k)
+            fp = turso_client.compute_row_fingerprint(row, is_sale=is_sale)
+            if existing_hashes.get(k) != fp:
+                existing_hashes[k] = fp
+                filtered.append(row)
+            else:
+                skipped += 1
+        return filtered, skipped
     
     for s_idx, target in enumerate(selected_sheets):
         sheet_base_pct = int((s_idx / num_sheets) * 90)
         sheet_span = int(90 / num_sheets)
 
+        existing_s_hashes = {}
+        existing_p_hashes = {}
+        initial_s_keys = set()
+        initial_p_keys = set()
+        if not clear_first:
+            _supabase_sync_status["message"] = f"Checking existing Turso cache for '{target}'..."
+            _supabase_sync_status["percent"] = max(10, sheet_base_pct + 2)
+            try:
+                existing_s_hashes = turso_client.fetch_existing_sheet_hashes(target, is_sale=True)
+                existing_p_hashes = turso_client.fetch_existing_sheet_hashes(target, is_sale=False)
+                if force_full:
+                    initial_s_keys = set(existing_s_hashes.keys())
+                    initial_p_keys = set(existing_p_hashes.keys())
+                print(f"[TURSO DIFF] [{target}] Loaded {len(existing_s_hashes):,} sale & {len(existing_p_hashes):,} purchase fingerprints from Turso.", flush=True)
+            except Exception as diff_err:
+                print(f"[TURSO DIFF WARN] [{target}] Could not fetch existing hashes, falling back to full upsert: {diff_err}", flush=True)
+                existing_s_hashes = {}
+                existing_p_hashes = {}
+
+        seen_s_keys = set()
+        seen_p_keys = set()
+        track_seen = bool(force_full and not clear_first)
+
         _supabase_sync_status["message"] = f"Reading '{target}' from Google Sheets..."
         _supabase_sync_status["percent"] = max(10, sheet_base_pct + 5)
-        print(f"[TURSO SYNC] [{target}] Streaming data to Turso (5,000 rows/pipeline)...", flush=True)
+        print(f"[TURSO SYNC] [{target}] Streaming data to Turso (diff-only upsert, 0 downtime)...", flush=True)
 
         target_s_synced = 0
         target_p_synced = 0
+        target_skipped = 0
         sync_lock = threading.Lock()
-        cleared_target = False
-
-        def _ensure_target_cleared():
-            nonlocal cleared_target
-            if cleared_target:
-                return
-            cleared_target = True
-            try:
-                t_s, t_p = turso_client.get_turso_sheet_counts(target)
-                if t_s > 0 or t_p > 0:
-                    turso_client.execute_pipeline([
-                        {"sql": "DELETE FROM sale_cache WHERE sheet_name = ?", "args": [turso_client.to_turso_val(target)]},
-                        {"sql": "DELETE FROM purchase_cache WHERE sheet_name = ?", "args": [turso_client.to_turso_val(target)]}
-                    ])
-                    print(f"[TURSO REWRITE] Cleared existing records for '{target}'.", flush=True)
-            except Exception as del_err:
-                print(f"[TURSO REWRITE WARN] Error clearing '{target}': {del_err}", flush=True)
 
         def _upload_slice_to_turso(sale_slice, purch_slice, pct_now):
-            nonlocal target_s_synced, target_p_synced, total_sale_all, total_purchase_all
+            nonlocal target_s_synced, target_p_synced, target_skipped, total_sale_all, total_purchase_all, total_skipped_all
+            diff_sale, s_skip = _filter_diff_slice(sale_slice, existing_s_hashes, seen_s_keys, True, track_seen)
+            diff_purch, p_skip = _filter_diff_slice(purch_slice, existing_p_hashes, seen_p_keys, False, track_seen)
+            slice_skipped = s_skip + p_skip
+
+            if not diff_sale and not diff_purch:
+                with sync_lock:
+                    target_skipped += slice_skipped
+                    total_skipped_all += slice_skipped
+                    _supabase_sync_status["percent"] = pct_now
+                    _supabase_sync_status["message"] = (
+                        f"Scanning '{target}' | New/Updated: {target_s_synced:,}S, {target_p_synced:,}P | "
+                        f"Unchanged skipped: {target_skipped:,} ({pct_now}%)"
+                    )
+                return
+
             PIPELINE_CHUNK = 5000
-            s_chunks = [sale_slice[i:i + PIPELINE_CHUNK] for i in range(0, len(sale_slice), PIPELINE_CHUNK)]
-            p_chunks = [purch_slice[i:i + PIPELINE_CHUNK] for i in range(0, len(purch_slice), PIPELINE_CHUNK)]
+            s_chunks = [diff_sale[i:i + PIPELINE_CHUNK] for i in range(0, len(diff_sale), PIPELINE_CHUNK)]
+            p_chunks = [diff_purch[i:i + PIPELINE_CHUNK] for i in range(0, len(diff_purch), PIPELINE_CHUNK)]
 
             tasks = []
             max_chunks = max(len(s_chunks), len(p_chunks))
@@ -3267,6 +3343,10 @@ def sync_selected_sheets_worker(selected_sheets, clear_first=False):
                     tasks.append(("sale_cache", s_chunks[idx], True))
                 if idx < len(p_chunks):
                     tasks.append(("purchase_cache", p_chunks[idx], False))
+
+            with sync_lock:
+                target_skipped += slice_skipped
+                total_skipped_all += slice_skipped
 
             def _worker(table_name, chunk_data, is_sale):
                 nonlocal target_s_synced, target_p_synced, total_sale_all, total_purchase_all
@@ -3282,7 +3362,10 @@ def sync_selected_sheets_worker(selected_sheets, clear_first=False):
                     _supabase_sync_status["percent"] = pct_now
                     _supabase_sync_status["sale_synced"] = total_sale_all
                     _supabase_sync_status["purchase_synced"] = total_purchase_all
-                    _supabase_sync_status["message"] = f"Saving '{target}' | Sales: {target_s_synced:,} | Purchases: {target_p_synced:,} ({pct_now}%)"
+                    _supabase_sync_status["message"] = (
+                        f"Saving '{target}' | Sales: {target_s_synced:,} | Purchases: {target_p_synced:,} "
+                        f"| Skipped: {target_skipped:,} ({pct_now}%)"
+                    )
 
             with ThreadPoolExecutor(max_workers=4) as executor:
                 futures = [executor.submit(_worker, tbl, chk, is_s) for tbl, chk, is_s in tasks]
@@ -3308,7 +3391,6 @@ def sync_selected_sheets_worker(selected_sheets, clear_first=False):
                         direct_sid, target, row_batch_size=15000
                     ):
                         direct_streamed = True
-                        _ensure_target_cleared()
                         pct_now = min(98, max(12, sheet_base_pct + int((cur_end / max(1, total_grid)) * sheet_span)))
                         _upload_slice_to_turso(sale_slice, purch_slice, pct_now)
                         del sale_slice, purch_slice
@@ -3367,13 +3449,11 @@ def sync_selected_sheets_worker(selected_sheets, clear_first=False):
                                     "sheet_name": target
                                 })
                             if len(buf) >= 10000:
-                                _ensure_target_cleared()
                                 pct_now = min(98, max(15, sheet_base_pct + int(sheet_span * 0.5)))
                                 _upload_slice_to_turso(buf if is_sale else [], [] if is_sale else buf, pct_now)
                                 buf.clear()
                                 gc.collect()
                     if buf:
-                        _ensure_target_cleared()
                         pct_now = min(98, max(20, sheet_base_pct + int(sheet_span * 0.9)))
                         _upload_slice_to_turso(buf if is_sale else [], [] if is_sale else buf, pct_now)
                         buf.clear()
@@ -3388,9 +3468,23 @@ def sync_selected_sheets_worker(selected_sheets, clear_first=False):
                 except Exception as p_err:
                     print(f"[SYNC PURCH ERROR] {target}: {p_err}", flush=True)
 
-        if target_s_synced == 0 and target_p_synced == 0:
+        # In Full Check mode, remove only keys deleted from the Google Sheet (only if sheet actually yielded rows)
+        if track_seen and (seen_s_keys or seen_p_keys):
+            stale_s = initial_s_keys - seen_s_keys if seen_s_keys else set()
+            stale_p = initial_p_keys - seen_p_keys if seen_p_keys else set()
+            if stale_s:
+                _supabase_sync_status["message"] = f"Removing {len(stale_s):,} deleted sale keys for '{target}'..."
+                turso_client.delete_stale_keys_from_turso("sale_cache", stale_s)
+            if stale_p:
+                _supabase_sync_status["message"] = f"Removing {len(stale_p):,} deleted purchase keys for '{target}'..."
+                turso_client.delete_stale_keys_from_turso("purchase_cache", stale_p)
+            if stale_s or stale_p:
+                print(f"[TURSO FULL CHECK] [{target}] Removed {len(stale_s):,} deleted sales & {len(stale_p):,} deleted purchases.", flush=True)
+
+        if target_s_synced == 0 and target_p_synced == 0 and target_skipped == 0:
             print(f"[TURSO SYNC] [{target}] [WARN] No data rows could be retrieved from sheet! Check permissions.", flush=True)
 
+        del existing_s_hashes, existing_p_hashes, initial_s_keys, initial_p_keys, seen_s_keys, seen_p_keys
         gc.collect()
 
     # Automatically query and preserve all currently active sheets in database
@@ -3410,14 +3504,22 @@ def sync_selected_sheets_worker(selected_sheets, clear_first=False):
         "active_sheets": sorted(list(active_sheets_set))
     })
     
+    if total_skipped_all > 0:
+        done_msg = (
+            f"Synced {total_sale_all:,} new/updated sales & {total_purchase_all:,} purchases to Turso "
+            f"({total_skipped_all:,} unchanged skipped)!"
+        )
+    else:
+        done_msg = f"Successfully loaded {total_sale_all:,} sale & {total_purchase_all:,} purchase records to Turso!"
+
     _supabase_sync_status = {
         "status": "success",
-        "message": f"Successfully loaded {total_sale_all:,} sale & {total_purchase_all:,} purchase records to Turso!",
+        "message": done_msg,
         "percent": 100,
         "sale_synced": total_sale_all,
         "purchase_synced": total_purchase_all
     }
-    print(f"[TURSO SYNC COMPLETE] Successfully uploaded {total_sale_all:,} Sales & {total_purchase_all:,} Purchases to Turso!", flush=True)
+    print(f"[TURSO SYNC COMPLETE] {done_msg}", flush=True)
 
 @app.route('/api/supabase-cache-status', methods=['GET', 'OPTIONS'])
 @app.route('/api/turso-cache-status', methods=['GET', 'OPTIONS'])
@@ -3542,14 +3644,15 @@ def sync_supabase_cache():
         
     req_data = request.get_json(force=True, silent=True) or {}
     selected_sheets = req_data.get("sheets", [])
-    clear_first = req_data.get("clear_first", True)
+    clear_first = bool(req_data.get("clear_first", False))
+    force_full = bool(req_data.get("force_full", False))
     
     if not selected_sheets:
         resp = jsonify({"status": "Error", "message": "No sheets selected"})
         resp.headers.add("Access-Control-Allow-Origin", "*")
         return resp, 400
         
-    threading.Thread(target=sync_selected_sheets_worker, args=(selected_sheets, clear_first)).start()
+    threading.Thread(target=sync_selected_sheets_worker, args=(selected_sheets, clear_first, force_full)).start()
     
     resp = jsonify({
         "status": "Success",
@@ -5904,7 +6007,13 @@ def send_sync_chunk():
         ticker_thread.start()
         
         try:
-            response = requests.post(web_app_url, json=payload, timeout=180)
+            compact_body = json.dumps(payload, separators=(',', ':')).encode('utf-8')
+            response = requests.post(
+                web_app_url,
+                data=compact_body,
+                headers={'Content-Type': 'application/json'},
+                timeout=180
+            )
         finally:
             stop_ticker.set()
             ticker_thread.join(timeout=1.0)
@@ -6135,10 +6244,12 @@ def sync_sheet():
             'isAppend': (mode == 'append')
         }
         
-        response = requests.post(web_app_url, json=payload, allow_redirects=False)
+        compact_body = json.dumps(payload, separators=(',', ':')).encode('utf-8')
+        req_headers = {'Content-Type': 'application/json'}
+        response = requests.post(web_app_url, data=compact_body, headers=req_headers, allow_redirects=False)
         if response.status_code in [302, 307, 308]:
             redirect_url = response.headers.get('Location')
-            response = requests.post(redirect_url, json=payload)
+            response = requests.post(redirect_url, data=compact_body, headers=req_headers)
             
         if response.status_code != 200:
             return jsonify({'error': f'Failed to write to Google Sheets. Status code: {response.status_code}'}), 500

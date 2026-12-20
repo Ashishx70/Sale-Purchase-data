@@ -973,6 +973,11 @@
                 <div id="sb-sheets-checklist" style="max-height: 160px; overflow-y: auto; background: rgba(255,255,255,0.8); border: 1px solid rgba(226, 232, 240, 0.9); border-radius: 10px; padding: 10px; display: flex; flex-direction: column; gap: 8px;">
                     <span style="font-size: 0.82rem; color: #94a3b8;">Loading available sheets...</span>
                 </div>
+                <label style="margin-top: 10px; display: flex; align-items: center; gap: 8px; padding: 8px 12px; border-radius: 10px; background: rgba(248, 250, 252, 0.7); border: 1px solid rgba(226, 232, 240, 0.85); backdrop-filter: blur(10px) saturate(180%); -webkit-backdrop-filter: blur(10px) saturate(180%); font-size: 0.78rem; color: #475569; font-weight: 600; cursor: pointer; transition: all 0.2s cubic-bezier(0.4, 0, 0.2, 1);">
+                    <input type="checkbox" id="sb-force-full" style="cursor: pointer; width: 15px; height: 15px; accent-color: #6366f1;">
+                    <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="#6366f1" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="23 4 23 10 17 10"></polyline><path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"></path></svg>
+                    <span>Also remove deleted sheet rows <span style="color:#64748b; font-weight:500;">(Default syncs new &amp; edited rows only)</span></span>
+                </label>
             </div>
 
             <!-- Progress Bar -->
@@ -1298,10 +1303,11 @@
             console.log(`[${startTime}] [SUPABASE SYNC] Initiating upload to Supabase for sheet(s): ${checkedBoxes.join(', ')}...`);
 
             try {
+                const forceFull = Boolean(document.getElementById('sb-force-full')?.checked);
                 const res = await fetch('/api/sync-supabase-cache', {
                     method: 'POST',
                     headers: { 'Content-Type': 'application/json' },
-                    body: JSON.stringify({ sheets: checkedBoxes, clear_first: false })
+                    body: JSON.stringify({ sheets: checkedBoxes, clear_first: false, force_full: forceFull })
                 });
                 const data = await res.json();
                 if (data.status !== 'Success') {

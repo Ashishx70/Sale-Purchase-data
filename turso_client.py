@@ -1,6 +1,7 @@
 import os
 import json
 import time
+import zlib
 import requests
 from requests.adapters import HTTPAdapter
 from urllib3.util.retry import Retry
@@ -94,10 +95,11 @@ def execute_pipeline(stmts, timeout=20):
         })
     requests_payload.append({"type": "close"})
 
+    payload_bytes = json.dumps({"requests": requests_payload}, separators=(",", ":")).encode("utf-8")
     resp = _session.post(
         url,
         headers=_get_headers(),
-        json={"requests": requests_payload},
+        data=payload_bytes,
         timeout=timeout
     )
     if resp.status_code != 200:
@@ -305,6 +307,86 @@ def get_turso_live_counts():
     except Exception as e:
         print(f"[TURSO LIVE COUNT ERR]: {e}", flush=True)
     return 0, 0
+
+
+def compute_row_fingerprint(row, is_sale=True):
+    """Compute a compact 32-bit CRC fingerprint for diff-based Turso sync."""
+    try:
+        qty = round(float(row.get("qty") or 0), 4) + 0.0
+    except (TypeError, ValueError):
+        qty = 0.0
+    try:
+        rate = round(float(row.get("rate") or 0), 4) + 0.0
+    except (TypeError, ValueError):
+        rate = 0.0
+    seller = str(row.get("seller_name") or "").strip()[:150]
+    if is_sale:
+        state = str(row.get("state") or "").strip()[:50]
+        raw = f"{qty}|{rate}|{state}|{seller}"
+    else:
+        raw = f"{qty}|{rate}|{seller}"
+    return zlib.crc32(raw.encode("utf-8"))
+
+
+def fetch_existing_sheet_hashes(sheet_or_fy, is_sale=True, page_size=15000):
+    """
+    Fetch {KEY_UPPER: crc32_int} for all rows of a sheet currently stored in Turso.
+    Uses keyset pagination over implicit rowid to avoid timeouts and minimize RAM.
+    """
+    candidates = _sheet_name_candidates(sheet_or_fy)
+    if not candidates:
+        return {}
+
+    table = "sale_cache" if is_sale else "purchase_cache"
+    placeholders = ",".join(["?"] * len(candidates))
+    cand_args = [to_turso_val(c) for c in candidates]
+    hashes = {}
+    last_rowid = 0
+
+    while True:
+        sql = (
+            f"SELECT rowid, key, qty, rate, state, seller_name "
+            f"FROM {table} "
+            f"WHERE sheet_name IN ({placeholders}) AND rowid > ? "
+            f"ORDER BY rowid ASC LIMIT ?"
+        )
+        args = cand_args + [to_turso_val(last_rowid), to_turso_val(page_size)]
+        results = execute_pipeline([{"sql": sql, "args": args}], timeout=25)
+        if not results:
+            break
+        rows = parse_turso_rows(results[0])
+        if not rows:
+            break
+        for row in rows:
+            k = str(row.get("key") or "").strip().upper()
+            if k:
+                hashes[k] = compute_row_fingerprint(row, is_sale=is_sale)
+            rid = int(row.get("rowid") or 0)
+            if rid > last_rowid:
+                last_rowid = rid
+        if len(rows) < page_size:
+            break
+
+    return hashes
+
+
+def delete_stale_keys_from_turso(table_name, keys, chunk_size=400):
+    """Delete specific stale keys from Turso in batched IN clauses (never wipes whole table)."""
+    if not keys:
+        return 0
+    clean_keys = list({str(k).strip().upper() for k in keys if k})
+    if not clean_keys:
+        return 0
+
+    deleted = 0
+    for i in range(0, len(clean_keys), chunk_size):
+        chunk = clean_keys[i:i + chunk_size]
+        placeholders = ",".join(["?"] * len(chunk))
+        sql = f"DELETE FROM {table_name} WHERE key IN ({placeholders})"
+        args = [to_turso_val(k) for k in chunk]
+        execute_pipeline([{"sql": sql, "args": args}], timeout=20)
+        deleted += len(chunk)
+    return deleted
 
 
 def batch_insert_turso(table_name, rows, chunk_size=2500, pipeline_batch=5000):
